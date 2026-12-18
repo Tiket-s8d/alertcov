@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -149,6 +150,12 @@ func (e Engine) scope(ctx context.Context, w domain.Workload, a MatchedAlert) ([
 		result[i] = domain.Unknown
 	}
 	if a.analysisErr != nil {
+		var conflict *vectorMatchingError
+		if errors.As(a.analysisErr, &conflict) {
+			for i := range result {
+				result[i] = domain.Fail
+			}
+		}
 		return result, a.analysisErr.Error()
 	}
 	m := a.analysis.selector

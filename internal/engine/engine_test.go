@@ -148,3 +148,29 @@ func TestConfiguredSemanticDefinition(t *testing.T) {
 		t.Fatalf("configured semantic not applied: %+v", got)
 	}
 }
+
+func TestAndVectorMatchingConflict(t *testing.T) {
+	now := time.Now()
+	e := Engine{Now: now}
+	w := domain.Workload{Namespace: "online-test", Replicas: 1, Containers: []domain.Container{{Pod: "web-transfers-569b449d49-lclzh", Name: "web-transfers"}}}
+	r := domain.Rule{ID: "kubernetes.crashloop", Match: domain.Match{AlertNames: []string{"devopsdp:NamespaceCrashLooping"}, Expression: true}}
+	left := `(sum by (namespace) (kube_pod_container_status_waiting_reason{namespace=~"online-test|qp|online-staging",reason="CrashLoopBackOff"}) > 0)`
+	right := `(count(kube_pod_labels{label_kth_pro_devops_team="money-transfers",namespace=~"online-test|qp|online-staging"}) > 0)`
+	for _, tt := range []struct {
+		modifier string
+		want     domain.Status
+	}{
+		{" and ", domain.Fail},
+		{" and on(namespace) ", domain.Fail},
+		{" and on() ", domain.Unknown},
+		{" and ignoring(namespace) ", domain.Unknown},
+	} {
+		t.Run(tt.modifier, func(t *testing.T) {
+			a := domain.Alert{Name: "devopsdp:NamespaceCrashLooping", Query: left + tt.modifier + right, Health: "ok", LastEvaluation: now, Interval: time.Minute}
+			got := e.Evaluate(context.Background(), w, r, MatchAlerts(r, []domain.Alert{a}))
+			if got.Status != tt.want || got.Candidates[0].Checks[1].Status != tt.want {
+				t.Fatalf("got %+v, want %s", got, tt.want)
+			}
+		})
+	}
+}

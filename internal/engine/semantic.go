@@ -81,6 +81,12 @@ func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordi
 	if !ok || b.Bool {
 		return semanticAnalysis{}, fmt.Errorf("unsupported alert condition")
 	}
+	if b.Op == "and" {
+		if err := vectorMatchingConflict(b); err != nil {
+			return semanticAnalysis{}, err
+		}
+		return semanticAnalysis{}, fmt.Errorf("unsupported conditional vector matching with and")
+	}
 	operand := b.Left
 	operator := b.Op
 	num, ok := b.Right.(*metricsql.NumberExpr)
