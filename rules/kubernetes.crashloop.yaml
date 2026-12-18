@@ -1,0 +1,15 @@
+id: kubernetes.crashloop
+name: Pod CrashLoopBackOff
+severity: critical
+match:
+  alert_names:
+    - KubePodCrashLooping
+    - PodCrashLooping
+  labels:
+    coverage_rule: kubernetes.crashloop
+scope:
+  resource: container
+checks:
+  - type: alert_exists
+  - type: alert_scope
+  - type: alert_health

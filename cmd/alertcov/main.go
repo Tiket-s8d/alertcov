@@ -1,0 +1,159 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"regexp"
+	"text/tabwriter"
+	"time"
+
+	"alertcov/internal/catalog"
+	"alertcov/internal/domain"
+	"alertcov/internal/engine"
+	"alertcov/internal/provider"
+)
+
+func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string, out, stderr io.Writer) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		fmt.Fprintln(out, "Usage: alertcov audit [flags] | alertcov validate [flags]")
+		return nil
+	}
+	if args[0] != "audit" && args[0] != "validate" {
+		return fmt.Errorf("unknown command %q", args[0])
+	}
+	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	f.SetOutput(stderr)
+	rulesDir := f.String("rules", "rules", "directory containing YAML rules")
+	profilePath := f.String("profile", "profiles/kubernetes-deployment.yaml", "YAML profile")
+	kubeconfig := f.String("kubeconfig", "", "kubeconfig path (default Kubernetes loading rules)")
+	namespace := f.String("namespace", "", "namespace to audit (empty = all)")
+	cluster := f.String("cluster", "", "logical cluster name")
+	clusterLabel := f.String("cluster-label", "", "metric cluster label, e.g. cluster")
+	vmAlert := f.String("vmalert", "", "vmalert base URL")
+	vm := f.String("vm", "", "VictoriaMetrics query base URL")
+	format := f.String("format", "table", "table or json")
+	details := f.Bool("details", false, "show scenario and candidate evidence in table")
+	timeout := f.Duration("timeout", 2*time.Minute, "overall audit timeout")
+	if err := f.Parse(args[1:]); err != nil {
+		return err
+	}
+	if f.NArg() != 0 {
+		return fmt.Errorf("unexpected argument %q", f.Arg(0))
+	}
+	profile, rules, err := catalog.Load(*rulesDir, *profilePath)
+	if err != nil {
+		return err
+	}
+	if args[0] == "validate" {
+		fmt.Fprintf(out, "Valid profile %s (%d rules)\n", profile.Name, len(rules))
+		return nil
+	}
+	if *vmAlert == "" || *vm == "" {
+		return fmt.Errorf("audit requires --vmalert and --vm")
+	}
+	if *format != "table" && *format != "json" {
+		return fmt.Errorf("unsupported format %q", *format)
+	}
+	if *timeout <= 0 {
+		return fmt.Errorf("timeout must be positive")
+	}
+	if *clusterLabel != "" {
+		if *cluster == "" || !regexp.MustCompile("^[a-zA-Z_][a-zA-Z0-9_]*$").MatchString(*clusterLabel) {
+			return fmt.Errorf("valid --cluster and --cluster-label required")
+		}
+		for _, reserved := range []string{"__name__", "namespace", "pod", "container", "reason"} {
+			if *clusterLabel == reserved {
+				return fmt.Errorf("reserved cluster label %q", reserved)
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	workloads, err := provider.Workloads(ctx, *kubeconfig, *namespace, *cluster)
+	if err != nil {
+		return err
+	}
+	alerts, err := (provider.HTTP{Base: *vmAlert, Token: os.Getenv("ALERTCOV_VMALERT_TOKEN")}).Alerts(ctx)
+	if err != nil {
+		return fmt.Errorf("load vmalert inventory: %w", err)
+	}
+	e := engine.Engine{Metrics: provider.HTTP{Base: *vm, Token: os.Getenv("ALERTCOV_VM_TOKEN")}, ClusterLabel: *clusterLabel, Now: time.Now()}
+	reports := make([]domain.Report, 0, len(workloads))
+	for _, w := range workloads {
+		report := domain.Report{Workload: w, Profile: profile.Name}
+		for _, r := range rules {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			report.Scenarios = append(report.Scenarios, e.Evaluate(ctx, w, r, alerts))
+		}
+		report.Coverage = domain.Calculate(report.Scenarios)
+		reports = append(reports, report)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if *format == "json" {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(reports)
+	}
+	return printTable(out, reports, *details)
+}
+
+func printTable(out io.Writer, reports []domain.Report, details bool) error {
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "WORKLOAD\tPROFILE\tPASS\tFAIL\tUNKNOWN\tSKIPPED\tCOVERAGE")
+	for _, r := range reports {
+		c := r.Coverage
+		percentage := "N/A"
+		if c.Percent != nil {
+			percentage = fmt.Sprintf("%.1f%%", *c.Percent)
+		}
+		fmt.Fprintf(w, "%s/%s\t%s\t%d\t%d\t%d\t%d\t%s\n", r.Workload.Namespace, r.Workload.Name, r.Profile, c.Pass, c.Fail, c.Unknown, c.Skipped, percentage)
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	if details {
+		for _, r := range reports {
+			fmt.Fprintf(out, "\n%s/%s\n", r.Workload.Namespace, r.Workload.Name)
+			for _, s := range r.Scenarios {
+				fmt.Fprintf(out, "  %s %s: %s\n", s.Status, s.RuleID, s.Reason)
+				for _, a := range s.Candidates {
+					fmt.Fprintf(out, "    %s (%s)\n", a.Alert, a.Group)
+					if a.Expression != "" {
+						fmt.Fprintf(out, "      expression: %s\n", a.Expression)
+					}
+					for _, c := range a.Checks {
+						fmt.Fprintf(out, "      %s %s: %s\n", c.Status, c.Type, c.Reason)
+					}
+					for _, target := range a.Targets {
+						if target.Scope != domain.Pass {
+							fmt.Fprintf(out, "      %s %s/%s\n", target.Scope, target.Pod, target.Name)
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
