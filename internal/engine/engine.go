@@ -23,19 +23,88 @@ type Engine struct {
 	Now          time.Time
 }
 
-func matches(rule domain.Rule, alert domain.Alert) bool {
+func metadataMatch(rule domain.Rule, alert domain.Alert) string {
 	if slices.Contains(rule.Match.AlertNames, alert.Name) {
-		return true
+		return "name"
 	}
 	if len(rule.Match.Labels) == 0 {
-		return false
+		return ""
 	}
 	for k, v := range rule.Match.Labels {
 		if alert.Labels[k] != v {
-			return false
+			return ""
 		}
 	}
-	return true
+	return "labels"
+}
+
+type MatchedAlert struct {
+	alert       domain.Alert
+	selector    *metricsql.MetricExpr
+	analysisErr error
+	method      string
+	exists      domain.Status
+}
+
+// MatchAlerts parses each rule once before auditing workloads.
+func MatchAlerts(rule domain.Rule, alerts []domain.Alert) []MatchedAlert {
+	var matches []MatchedAlert
+	for _, alert := range alerts {
+		method := metadataMatch(rule, alert)
+		if method == "" && !rule.Match.Expression {
+			continue
+		}
+		match := MatchedAlert{alert: alert, method: method, exists: domain.Pass}
+		if alert.DatasourceType != "" && alert.DatasourceType != "prometheus" {
+			match.analysisErr = fmt.Errorf("unsupported datasource")
+		} else {
+			expr, err := metricsql.Parse(alert.Query)
+			match.analysisErr = err
+			if err == nil {
+				match.selector, match.analysisErr = selector(expr)
+				if rule.Match.Expression {
+					switch {
+					case match.selector != nil && containsCrashloop(match.selector):
+						match.method = "expression"
+					case match.method == "" && match.analysisErr != nil && containsCrashloop(expr):
+						match.method, match.exists = "expression_hint", domain.Unknown
+					}
+				}
+			}
+		}
+		if match.method != "" {
+			matches = append(matches, match)
+		}
+	}
+	return matches
+}
+
+// The crashloop metric and reason must refer to the same selector branch.
+// Unsupported expression shapes only supply a possible match.
+func containsCrashloop(expr metricsql.Expr) bool {
+	found := false
+	metricsql.VisitAll(expr, func(node metricsql.Expr) {
+		m, ok := node.(*metricsql.MetricExpr)
+		if !ok {
+			return
+		}
+		labels := map[string]string{"__name__": metric, "reason": "CrashLoopBackOff"}
+		for _, group := range m.LabelFilterss {
+			if hasCrashloopMetric(group) && evalFilters(group, labels, false) != domain.Fail {
+				found = true
+			}
+		}
+	})
+	return found
+}
+
+func hasCrashloopMetric(group []metricsql.LabelFilter) bool {
+	for _, filter := range group {
+		if filter.Label == "__name__" && filter.Value == metric && !filter.IsNegative && !filter.IsRegexp {
+			return true
+		}
+	}
+	return false
 }
 
 func health(a domain.Alert, now time.Time) domain.Check {
@@ -58,11 +127,7 @@ func health(a domain.Alert, now time.Time) domain.Check {
 }
 
 // selector recognizes only expressions with a direct, filtering crashloop condition.
-func selector(query string) (*metricsql.MetricExpr, error) {
-	expr, err := metricsql.Parse(query)
-	if err != nil {
-		return nil, err
-	}
+func selector(expr metricsql.Expr) (*metricsql.MetricExpr, error) {
 	b, ok := expr.(*metricsql.BinaryOpExpr)
 	if !ok || b.Bool {
 		return nil, fmt.Errorf("unsupported alert condition")
@@ -72,6 +137,17 @@ func selector(query string) (*metricsql.MetricExpr, error) {
 		return nil, fmt.Errorf("unsupported crashloop threshold")
 	}
 	left := b.Left
+	if aggr, ok := left.(*metricsql.AggrFuncExpr); ok {
+		// Nonnegative values remain detectable with max and sum, provided that
+		// individual pods remain identifiable and the sum is not compared to 1 exactly.
+		validFunction := aggr.Name == "max" || (aggr.Name == "sum" && b.Op != "==")
+		if !validFunction || len(aggr.Args) != 1 || aggr.Limit != 0 ||
+			aggr.Modifier.Op != "by" || !slices.Contains(aggr.Modifier.Args, "namespace") ||
+			!slices.Contains(aggr.Modifier.Args, "pod") {
+			return nil, fmt.Errorf("unsupported aggregation")
+		}
+		left = aggr.Args[0]
+	}
 	if fn, ok := left.(*metricsql.FuncExpr); ok {
 		if fn.Name != "max_over_time" || len(fn.Args) != 1 {
 			return nil, fmt.Errorf("unsupported function %s", fn.Name)
@@ -87,13 +163,7 @@ func selector(query string) (*metricsql.MetricExpr, error) {
 		return nil, fmt.Errorf("unsupported expression or recording rule")
 	}
 	for _, group := range m.LabelFilterss {
-		found := false
-		for _, filter := range group {
-			if filter.Label == "__name__" && filter.Value == metric && !filter.IsNegative && !filter.IsRegexp {
-				found = true
-			}
-		}
-		if !found {
+		if !hasCrashloopMetric(group) {
 			return nil, fmt.Errorf("unsupported metric selector")
 		}
 	}
@@ -140,18 +210,15 @@ func evalSelector(m *metricsql.MetricExpr, labels map[string]string, complete bo
 	return best
 }
 
-func (e Engine) scope(ctx context.Context, w domain.Workload, a domain.Alert) ([]domain.Status, string) {
+func (e Engine) scope(ctx context.Context, w domain.Workload, a MatchedAlert) ([]domain.Status, string) {
 	result := make([]domain.Status, len(w.Containers))
 	for i := range result {
 		result[i] = domain.Unknown
 	}
-	if a.DatasourceType != "" && a.DatasourceType != "prometheus" {
-		return result, "unsupported datasource"
+	if a.analysisErr != nil {
+		return result, a.analysisErr.Error()
 	}
-	m, err := selector(a.Query)
-	if err != nil {
-		return result, err.Error()
-	}
+	m := a.selector
 	needsMetrics := false
 	for i, c := range w.Containers {
 		labels := e.labels(w, c)
@@ -211,7 +278,7 @@ func summarize(statuses []domain.Status) domain.Status {
 	return best
 }
 
-func (e Engine) Evaluate(ctx context.Context, w domain.Workload, r domain.Rule, alerts []domain.Alert) domain.Scenario {
+func (e Engine) Evaluate(ctx context.Context, w domain.Workload, r domain.Rule, alerts []MatchedAlert) domain.Scenario {
 	s := domain.Scenario{RuleID: r.ID, Severity: r.Severity, Candidates: []domain.Candidate{}}
 	if len(w.Containers) == 0 {
 		s.Status, s.Reason = domain.Unknown, "no active regular containers were discovered"
@@ -225,11 +292,8 @@ func (e Engine) Evaluate(ctx context.Context, w domain.Workload, r domain.Rule, 
 		combined[i] = domain.Fail
 	}
 	for _, a := range alerts {
-		if !matches(r, a) {
-			continue
-		}
 		perContainer, reason := e.scope(ctx, w, a)
-		h := health(a, e.Now)
+		h := health(a.alert, e.Now)
 		scopeStatus := summarize(perContainer)
 		counts := map[domain.Status]int{}
 		targets := make([]domain.TargetFinding, 0, len(perContainer))
@@ -245,8 +309,8 @@ func (e Engine) Evaluate(ctx context.Context, w domain.Workload, r domain.Rule, 
 				combined[i] = domain.Unknown
 			}
 		}
-		s.Candidates = append(s.Candidates, domain.Candidate{Alert: a.Name, Group: a.Group, ID: a.ID, Expression: a.Query, Targets: targets, Checks: []domain.Check{
-			{Type: domain.Exists, Status: domain.Pass, Reason: "loaded matching alert"},
+		s.Candidates = append(s.Candidates, domain.Candidate{Alert: a.alert.Name, Group: a.alert.Group, ID: a.alert.ID, Expression: a.alert.Query, MatchMethod: a.method, Targets: targets, Checks: []domain.Check{
+			{Type: domain.Exists, Status: a.exists, Reason: "loaded alert matched by " + a.method},
 			{Type: domain.Scope, Status: scopeStatus, Reason: fmt.Sprintf("%s (%d covered, %d excluded, %d unknown)", reason, counts[domain.Pass], counts[domain.Fail], counts[domain.Unknown])},
 			h,
 		}})

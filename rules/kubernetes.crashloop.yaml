@@ -2,6 +2,7 @@ id: kubernetes.crashloop
 name: Pod CrashLoopBackOff
 severity: critical
 match:
+  expression: true
   alert_names:
     - KubePodCrashLooping
     - PodCrashLooping

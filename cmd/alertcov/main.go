@@ -96,6 +96,10 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 		return fmt.Errorf("load vmalert inventory: %w", err)
 	}
 	e := engine.Engine{Metrics: provider.HTTP{Base: *vm, Token: os.Getenv("ALERTCOV_VM_TOKEN")}, ClusterLabel: *clusterLabel, Now: time.Now()}
+	matches := make(map[string][]engine.MatchedAlert, len(rules))
+	for _, r := range rules {
+		matches[r.ID] = engine.MatchAlerts(r, alerts)
+	}
 	reports := make([]domain.Report, 0, len(workloads))
 	for _, w := range workloads {
 		report := domain.Report{Workload: w, Profile: profile.Name}
@@ -103,7 +107,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			report.Scenarios = append(report.Scenarios, e.Evaluate(ctx, w, r, alerts))
+			report.Scenarios = append(report.Scenarios, e.Evaluate(ctx, w, r, matches[r.ID]))
 		}
 		report.Coverage = domain.Calculate(report.Scenarios)
 		reports = append(reports, report)

@@ -51,7 +51,7 @@ func TestAuditEndToEnd(t *testing.T) {
 			fmt.Fprint(w, `{"apiVersion":"v1","kind":"PodList","items":[{"metadata":{"name":"payment-123","namespace":"production","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"payment-rs","uid":"rs1","controller":true}]},"spec":{"containers":[{"name":"app"},{"name":"sidecar"}]},"status":{"phase":"Running"}}]}`)
 		case "/api/v1/rules":
 			query := `max_over_time(kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff",team="payments"}[5m]) >= 1`
-			fmt.Fprintf(w, `{"status":"success","data":{"groups":[{"name":"kubernetes","interval":60,"rules":[{"id":"1","type":"alerting","name":"KubePodCrashLooping","query":%q,"health":"ok","lastEvaluation":%q,"datasourceType":"prometheus"}]}]}}`, query, now)
+			fmt.Fprintf(w, `{"status":"success","data":{"groups":[{"name":"kubernetes","interval":60,"rules":[{"id":"1","type":"alerting","name":"ContainerRestartProblem","query":%q,"health":"ok","lastEvaluation":%q,"datasourceType":"prometheus"}]}]}}`, query, now)
 		case "/api/v1/query":
 			metricsQueried.Store(true)
 			fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"kube_pod_container_status_waiting_reason","namespace":"production","pod":"payment-123","container":"app","reason":"CrashLoopBackOff","team":"payments"}},{"metric":{"__name__":"kube_pod_container_status_waiting_reason","namespace":"production","pod":"payment-123","container":"sidecar","reason":"CrashLoopBackOff","team":"payments"}}]}}`)
@@ -76,6 +76,9 @@ func TestAuditEndToEnd(t *testing.T) {
 	}
 	if len(reports) != 1 || reports[0].Coverage.Percent == nil || *reports[0].Coverage.Percent != 100 || !metricsQueried.Load() {
 		t.Fatalf("expected complete coverage with VM lookup: %s", stdout.String())
+	}
+	if reports[0].Scenarios[0].Candidates[0].MatchMethod != "expression" {
+		t.Fatalf("expected expression match: %s", stdout.String())
 	}
 	if selectorQueried.Load() {
 		t.Fatal("default profile should not select labels")

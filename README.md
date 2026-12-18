@@ -63,6 +63,7 @@ id: kubernetes.crashloop
 name: Pod CrashLoopBackOff
 severity: critical
 match:
+  expression: true
   alert_names:
     - KubePodCrashLooping
     - PodCrashLooping
@@ -76,7 +77,7 @@ checks:
   - type: alert_health
 ```
 
-Сопоставление выполняется по точному имени из списка либо по совместному совпадению всех заданных labels. Label-механизм необязателен. Идентификатор соответствует имени файла без расширения.
+При `expression: true` анализатор распознаёт CrashLoopBackOff по AST MetricsQL: учитывает метрику, фильтр reason, сравнение и поддерживаемые функции и агрегации. Для распознавания не требуется заранее менять имена или labels загруженных алертов. Имя и labels остаются дополнительными способами сопоставления для существующих правил. Поле `match_method` в JSON показывает источник совпадения: `expression`, `name`, `labels` или `expression_hint`. Последний означает, что выражение содержит подходящий селектор, но его полную семантику пока нельзя подтвердить. В этом случае Exists и Scope получают UNKNOWN при отсутствии явного совпадения по имени или labels. Идентификатор соответствует имени файла без расширения.
 
 `profiles/kubernetes-deployment.yaml` объединяет сценарии:
 
@@ -99,9 +100,11 @@ rules:
 ```promql
 kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"} > 0
 max_over_time(kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"}[5m]) >= 1
+max by (namespace, pod) (kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"}) >= 1
+sum by (namespace, pod) (kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"}) > 0
 ```
 
-Допустимые сравнения — `> 0`, `>= 1`, `== 1`. Если селектор содержит неизвестные labels, выполняется instant query соответствующей метрики в VictoriaMetrics. Найденные реальные labels могут подтвердить совпадение. При отсутствии данных сохраняется UNKNOWN.
+Допустимые сравнения — `> 0`, `>= 1`, `== 1` (кроме `sum` с точным равенством). Агрегации `max` и `sum` с `by(namespace,pod,...)` сохраняют идентичность Pod; агрегации с limit или без этих labels возвращают UNKNOWN. Если селектор содержит неизвестные labels, выполняется instant query соответствующей метрики в VictoriaMetrics. Найденные реальные labels могут подтвердить совпадение. При отсутствии данных сохраняется UNKNOWN.
 
 Если все контейнеры покрыты хотя бы одним здоровым подходящим алертом, сценарий PASS. Несколько алертов могут совместно покрыть разные контейнеры. Если хотя бы один контейнер доказанно исключён всеми доступными кандидатами или кандидаты нездоровы, результат FAIL. Если исключение не доказано, но подтверждения нет, результат UNKNOWN. Для Deployment с желаемыми нулевыми репликами без активных Pod применяется SKIPPED; для ненулевого deployment без Pod — UNKNOWN.
 

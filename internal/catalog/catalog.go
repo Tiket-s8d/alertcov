@@ -69,7 +69,7 @@ func validate(id string, r domain.Rule) error {
 	if id != "kubernetes.crashloop" || r.Scope.Resource != "container" {
 		return fmt.Errorf("%s: unsupported scenario or resource", id)
 	}
-	if len(r.Match.AlertNames) == 0 && len(r.Match.Labels) == 0 {
+	if len(r.Match.AlertNames) == 0 && len(r.Match.Labels) == 0 && !r.Match.Expression {
 		return fmt.Errorf("%s: at least one matcher is required", id)
 	}
 	for _, name := range r.Match.AlertNames {

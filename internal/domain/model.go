@@ -26,6 +26,7 @@ type CheckSpec struct {
 type Match struct {
 	AlertNames []string          `yaml:"alert_names"`
 	Labels     map[string]string `yaml:"labels"`
+	Expression bool              `yaml:"expression"`
 }
 
 type Rule struct {
@@ -81,12 +82,13 @@ type Check struct {
 }
 
 type Candidate struct {
-	Alert      string          `json:"alert"`
-	Group      string          `json:"group"`
-	ID         string          `json:"id"`
-	Expression string          `json:"expression,omitempty"`
-	Checks     []Check         `json:"checks"`
-	Targets    []TargetFinding `json:"targets,omitempty"`
+	Alert       string          `json:"alert"`
+	Group       string          `json:"group"`
+	ID          string          `json:"id"`
+	Expression  string          `json:"expression,omitempty"`
+	MatchMethod string          `json:"match_method,omitempty"`
+	Checks      []Check         `json:"checks"`
+	Targets     []TargetFinding `json:"targets,omitempty"`
 }
 
 type TargetFinding struct {
