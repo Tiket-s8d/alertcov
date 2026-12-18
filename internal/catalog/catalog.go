@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"alertcov/internal/domain"
@@ -69,8 +70,20 @@ func validate(id string, r domain.Rule) error {
 	if id != "kubernetes.crashloop" || r.Scope.Resource != "container" {
 		return fmt.Errorf("%s: unsupported scenario or resource", id)
 	}
-	if len(r.Match.AlertNames) == 0 && len(r.Match.Labels) == 0 && !r.Match.Expression {
+	if len(r.Match.AlertNames) == 0 && len(r.Match.Labels) == 0 && !r.MatchesExpression() {
 		return fmt.Errorf("%s: at least one matcher is required", id)
+	}
+	sem := r.SemanticDefinition()
+	if !regexp.MustCompile("^[a-zA-Z_:][a-zA-Z0-9_:]*$").MatchString(sem.Metric) {
+		return fmt.Errorf("%s: invalid semantic metric", id)
+	}
+	for key := range sem.Labels {
+		if !regexp.MustCompile("^[a-zA-Z_][a-zA-Z0-9_]*$").MatchString(key) || key == "__name__" || key == "namespace" || key == "pod" || key == "container" {
+			return fmt.Errorf("%s: invalid semantic label %q", id, key)
+		}
+	}
+	if sem.Condition.Matches(0) || !sem.Condition.Matches(1) {
+		return fmt.Errorf("%s: semantic condition must detect a binary metric changing from 0 to 1", id)
 	}
 	for _, name := range r.Match.AlertNames {
 		if strings.TrimSpace(name) == "" {

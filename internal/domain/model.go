@@ -29,15 +29,62 @@ type Match struct {
 	Expression bool              `yaml:"expression"`
 }
 
+type Condition struct {
+	Operator string  `yaml:"operator"`
+	Value    float64 `yaml:"value"`
+}
+
+type SemanticSpec struct {
+	Metric    string            `yaml:"metric"`
+	Labels    map[string]string `yaml:"labels"`
+	Condition Condition         `yaml:"condition"`
+}
+
 type Rule struct {
-	ID       string `yaml:"id"`
-	Name     string `yaml:"name"`
-	Severity string `yaml:"severity"`
-	Match    Match  `yaml:"match"`
+	ID       string        `yaml:"id"`
+	Name     string        `yaml:"name"`
+	Severity string        `yaml:"severity"`
+	Match    Match         `yaml:"match"`
+	Semantic *SemanticSpec `yaml:"semantic"`
 	Scope    struct {
 		Resource string `yaml:"resource"`
 	} `yaml:"scope"`
 	Checks []CheckSpec `yaml:"checks"`
+}
+
+// SemanticDefinition keeps existing crashloop profiles compatible.
+func (r Rule) SemanticDefinition() SemanticSpec {
+	if r.Semantic != nil {
+		return *r.Semantic
+	}
+	return SemanticSpec{
+		Metric:    "kube_pod_container_status_waiting_reason",
+		Labels:    map[string]string{"reason": "CrashLoopBackOff"},
+		Condition: Condition{Operator: ">", Value: 0},
+	}
+}
+
+func (r Rule) MatchesExpression() bool {
+	return r.Match.Expression || r.Semantic != nil
+}
+
+func (c Condition) Matches(value float64) bool {
+	switch c.Operator {
+	case ">":
+		return value > c.Value
+	case ">=":
+		return value >= c.Value
+	case "==":
+		return value == c.Value
+	case "!=":
+		return value != c.Value
+	case "<":
+		return value < c.Value
+	case "<=":
+		return value <= c.Value
+	default:
+		return false
+	}
 }
 
 type Profile struct {
@@ -75,6 +122,11 @@ type Alert struct {
 	Interval       time.Duration
 }
 
+type Inventory struct {
+	Alerts     []Alert
+	Recordings []Alert
+}
+
 type Check struct {
 	Type   CheckType `json:"type"`
 	Status Status    `json:"status"`
@@ -82,13 +134,15 @@ type Check struct {
 }
 
 type Candidate struct {
-	Alert       string          `json:"alert"`
-	Group       string          `json:"group"`
-	ID          string          `json:"id"`
-	Expression  string          `json:"expression,omitempty"`
-	MatchMethod string          `json:"match_method,omitempty"`
-	Checks      []Check         `json:"checks"`
-	Targets     []TargetFinding `json:"targets,omitempty"`
+	Alert            string          `json:"alert"`
+	Group            string          `json:"group"`
+	ID               string          `json:"id"`
+	Expression       string          `json:"expression,omitempty"`
+	ResolvedSelector string          `json:"resolved_selector,omitempty"`
+	MatchMethod      string          `json:"match_method,omitempty"`
+	RecordingRules   []string        `json:"recording_rules,omitempty"`
+	Checks           []Check         `json:"checks"`
+	Targets          []TargetFinding `json:"targets,omitempty"`
 }
 
 type TargetFinding struct {

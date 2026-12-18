@@ -8,6 +8,8 @@ import (
 	"alertcov/internal/domain"
 )
 
+const metric = "kube_pod_container_status_waiting_reason"
+
 func TestCrashloopCoverage(t *testing.T) {
 	now := time.Now()
 	e := Engine{Now: now}
@@ -82,5 +84,67 @@ func TestExpressionMatching(t *testing.T) {
 				t.Fatalf("got %+v, want %s via %q", got, tt.want, tt.method)
 			}
 		})
+	}
+}
+
+func TestRecordingRuleAnalysis(t *testing.T) {
+	now := time.Now()
+	e := Engine{Now: now}
+	w := domain.Workload{Namespace: "production", Replicas: 1, Containers: []domain.Container{{Pod: "payment-123", Name: "app"}}}
+	r := domain.Rule{ID: "kubernetes.crashloop", Match: domain.Match{AlertNames: []string{"Crash"}, Expression: true}}
+	raw := metric + `{reason="CrashLoopBackOff"}`
+	recording := func(name, query string) domain.Alert {
+		return domain.Alert{Name: name, Query: query, Health: "ok", LastEvaluation: now, Interval: time.Minute}
+	}
+	base := recording("pod:crashloop:max", "max by(namespace,pod) ("+raw+")")
+	chain := recording("pod:crashloop:sum", "sum by(namespace,pod) (pod:crashloop:max)")
+	stale := base
+	stale.LastEvaluation = now.Add(-10 * time.Minute)
+	tests := []struct {
+		name       string
+		query      string
+		recordings []domain.Alert
+		want       domain.Status
+	}{
+		{"direct recording", base.Name + " > 0", []domain.Alert{base}, domain.Pass},
+		{"chain", chain.Name + " >= 1", []domain.Alert{chain, base}, domain.Pass},
+		{"namespace filter", base.Name + `{namespace!="production"} > 0`, []domain.Alert{base}, domain.Fail},
+		{"lost label", base.Name + `{container="app"} > 0`, []domain.Alert{base}, domain.Unknown},
+		{"unhealthy dependency", base.Name + " > 0", []domain.Alert{stale}, domain.Fail},
+		{"ambiguous definitions", base.Name + " > 0", []domain.Alert{base, base}, domain.Unknown},
+		{"unsupported sum comparison", chain.Name + " == 1", []domain.Alert{base, chain}, domain.Unknown},
+		{"unrelated recording", "other:count > 0", []domain.Alert{recording("other:count", "other_metric")}, domain.Fail},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := recording("ArbitraryAlert", tt.query)
+			got := e.Evaluate(context.Background(), w, r, MatchAlerts(r, []domain.Alert{a}, tt.recordings...))
+			if got.Status != tt.want {
+				t.Fatalf("got %+v; want %s", got, tt.want)
+			}
+			if tt.want == domain.Pass && got.Candidates[0].MatchMethod != "recording_rule" {
+				t.Fatalf("missing recording provenance: %+v", got)
+			}
+		})
+	}
+	cycle := []domain.Alert{recording("first", "second"), recording("second", "first")}
+	known := recording("Crash", "first > 0")
+	got := e.Evaluate(context.Background(), w, r, MatchAlerts(r, []domain.Alert{known}, cycle...))
+	if got.Status != domain.Unknown {
+		t.Fatalf("cycle: %+v", got)
+	}
+}
+
+func TestConfiguredSemanticDefinition(t *testing.T) {
+	now := time.Now()
+	e := Engine{Now: now}
+	r := domain.Rule{ID: "kubernetes.crashloop", Semantic: &domain.SemanticSpec{
+		Metric: "custom_container_failure", Labels: map[string]string{"state": "failed"}, Condition: domain.Condition{Operator: ">=", Value: 1},
+	}}
+	w := domain.Workload{Namespace: "production", Replicas: 1, Containers: []domain.Container{{Pod: "p", Name: "app"}}}
+	a := domain.Alert{Name: "Custom", Query: `0 < custom_container_failure{state="failed"}`, Health: "ok", LastEvaluation: now, Interval: time.Minute}
+	got := e.Evaluate(context.Background(), w, r, MatchAlerts(r, []domain.Alert{a}))
+	if got.Status != domain.Pass {
+		t.Fatalf("configured semantic not applied: %+v", got)
 	}
 }

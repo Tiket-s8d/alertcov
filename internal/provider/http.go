@@ -49,7 +49,8 @@ func (h HTTP) get(ctx context.Context, path string, params url.Values, target an
 	return json.NewDecoder(resp.Body).Decode(target)
 }
 
-func (h HTTP) Alerts(ctx context.Context) ([]domain.Alert, error) {
+func (h HTTP) Inventory(ctx context.Context) (domain.Inventory, error) {
+	var inventory domain.Inventory
 	var response struct {
 		Status string
 		Data   struct {
@@ -65,26 +66,28 @@ func (h HTTP) Alerts(ctx context.Context) ([]domain.Alert, error) {
 		}
 	}
 	if err := h.get(ctx, "/api/v1/rules", nil, &response); err != nil {
-		return nil, err
+		return inventory, err
 	}
 	if response.Status != "success" {
-		return nil, fmt.Errorf("vmalert API status %q", response.Status)
+		return inventory, fmt.Errorf("vmalert API status %q", response.Status)
 	}
-	var alerts []domain.Alert
 	for _, group := range response.Data.Groups {
 		for _, rule := range group.Rules {
-			if rule.Type != "alerting" {
-				continue
-			}
-			alerts = append(alerts, domain.Alert{
+			loaded := domain.Alert{
 				ID: rule.ID, Group: group.Name, Name: rule.Name, Query: rule.Query,
 				Labels: rule.Labels, DatasourceType: rule.DatasourceType,
 				Health: rule.Health, LastError: rule.LastError, LastEvaluation: rule.LastEvaluation,
 				Interval: time.Duration(group.Interval * float64(time.Second)),
-			})
+			}
+			switch rule.Type {
+			case "alerting":
+				inventory.Alerts = append(inventory.Alerts, loaded)
+			case "recording":
+				inventory.Recordings = append(inventory.Recordings, loaded)
+			}
 		}
 	}
-	return alerts, nil
+	return inventory, nil
 }
 
 // QueryLabels only uses current metric series to resolve selector labels.

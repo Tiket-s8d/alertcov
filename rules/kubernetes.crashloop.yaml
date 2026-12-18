@@ -1,6 +1,13 @@
 id: kubernetes.crashloop
 name: Pod CrashLoopBackOff
 severity: critical
+semantic:
+  metric: kube_pod_container_status_waiting_reason
+  labels:
+    reason: CrashLoopBackOff
+  condition:
+    operator: ">"
+    value: 0
 match:
   expression: true
   alert_names:

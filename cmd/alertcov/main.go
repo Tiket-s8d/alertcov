@@ -84,6 +84,11 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 				return fmt.Errorf("reserved cluster label %q", reserved)
 			}
 		}
+		for _, rule := range rules {
+			if _, exists := rule.SemanticDefinition().Labels[*clusterLabel]; exists {
+				return fmt.Errorf("cluster label %q overlaps semantic labels in rule %s", *clusterLabel, rule.ID)
+			}
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
@@ -91,14 +96,14 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	alerts, err := (provider.HTTP{Base: *vmAlert, Token: os.Getenv("ALERTCOV_VMALERT_TOKEN")}).Alerts(ctx)
+	inventory, err := (provider.HTTP{Base: *vmAlert, Token: os.Getenv("ALERTCOV_VMALERT_TOKEN")}).Inventory(ctx)
 	if err != nil {
 		return fmt.Errorf("load vmalert inventory: %w", err)
 	}
 	e := engine.Engine{Metrics: provider.HTTP{Base: *vm, Token: os.Getenv("ALERTCOV_VM_TOKEN")}, ClusterLabel: *clusterLabel, Now: time.Now()}
 	matches := make(map[string][]engine.MatchedAlert, len(rules))
 	for _, r := range rules {
-		matches[r.ID] = engine.MatchAlerts(r, alerts)
+		matches[r.ID] = engine.MatchAlerts(r, inventory.Alerts, inventory.Recordings...)
 	}
 	reports := make([]domain.Report, 0, len(workloads))
 	for _, w := range workloads {
@@ -146,6 +151,12 @@ func printTable(out io.Writer, reports []domain.Report, details bool) error {
 					fmt.Fprintf(out, "    %s (%s)\n", a.Alert, a.Group)
 					if a.Expression != "" {
 						fmt.Fprintf(out, "      expression: %s\n", a.Expression)
+					}
+					if a.ResolvedSelector != "" {
+						fmt.Fprintf(out, "      source selector: %s\n", a.ResolvedSelector)
+					}
+					if len(a.RecordingRules) > 0 {
+						fmt.Fprintf(out, "      recording rules: %v\n", a.RecordingRules)
 					}
 					for _, c := range a.Checks {
 						fmt.Fprintf(out, "      %s %s: %s\n", c.Status, c.Type, c.Reason)
