@@ -1,0 +1,15 @@
+id: kubernetes.container_start_failed
+name: Container start failure
+severity: critical
+semantic:
+  metric: kube_pod_container_status_waiting_reason
+  reasons: [CreateContainerConfigError, CreateContainerError]
+  condition:
+    operator: ">"
+    value: 0
+scope:
+  resource: container
+checks:
+  - type: alert_exists
+  - type: alert_scope
+  - type: alert_health

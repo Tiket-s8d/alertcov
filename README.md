@@ -1,30 +1,35 @@
 # Alerting Coverage Auditor
 
-Go CLI для аудита покрытия Kubernetes Deployment правилами алертинга vmalert. Первый сценарий — `kubernetes.crashloop`.
+Go CLI для аудита правил vmalert, покрывающих Kubernetes Deployment. Базовый профиль проверяет CrashLoopBackOff. Расширенный профиль проверяет 11 сценариев.
 
-## Каталог обязательных алертов для Pod
+## Каталог алертов для Pod
 
-Целевой набор для Pod долгоживущих сервисов Kubernetes и принадлежащих им контейнеров. Каждый сценарий должен покрываться действующим алертом с проверяемой областью действия и здоровым вычислением. Пороговые интервалы предстоит уточнить под профили сервисов.
+Выберите профиль [kubernetes-full.yaml](profiles/kubernetes-full.yaml) для аудита всего каталога. По умолчанию используется [kubernetes-deployment.yaml](profiles/kubernetes-deployment.yaml) с одним сценарием. У каждого профиля собственный `label_selector`.
 
-| Сценарий | Уровень | Условие отказа | Реализация |
-| --- | --- | --- | --- |
-| `kubernetes.crashloop` | Container | Контейнер вошёл в CrashLoopBackOff | Готово |
-| `kubernetes.oomkilled` | Container | Контейнер недавно завершён из-за нехватки памяти (OOMKilled) | План |
-| `kubernetes.frequent_restarts` | Container | Количество перезапусков превышает порог за заданное время | План |
-| `kubernetes.image_pull_failed` | Container | Ошибка загрузки образа (ErrImagePull / ImagePullBackOff) сохраняется | План |
-| `kubernetes.container_start_failed` | Container | Контейнер не запускается из-за ошибки создания или конфигурации | План |
-| `kubernetes.pod_not_ready` | Pod | Pod длительное время не готов принимать трафик | План |
-| `kubernetes.pod_pending` | Pod | Pod длительное время остаётся в Pending | План |
-| `kubernetes.pod_unschedulable` | Pod | Планировщик не может назначить Pod на Node | План |
-| `kubernetes.init_container_failed` | Init container | Init-контейнер падает или блокирует запуск Pod | План |
-| `kubernetes.pod_terminating` | Pod | Удаление Pod не завершается за допустимое время | План |
-| `kubernetes.pod_failed` | Pod | Pod перешёл в Failed, включая случаи eviction | План |
+```sh
+./alertcov validate --profile profiles/kubernetes-full.yaml
+./alertcov audit --profile profiles/kubernetes-full.yaml --namespace production \
+  --vmalert http://localhost:8880 --vm http://localhost:8428 \
+  --details --stats --handoff alert-tasks.md
+```
 
-Источники для определения состояний и построения MetricsQL-условий — [Pod Lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/) и [каталог метрик Pod в kube-state-metrics](https://github.com/kubernetes/kube-state-metrics/blob/main/docs/metrics/workload/pod-metrics.md).
+| Сценарий | Область | Что должно обнаруживать правило |
+| --- | --- | --- |
+| [CrashLoopBackOff](rules/kubernetes.crashloop.yaml) | Контейнер | Ожидание с причиной CrashLoopBackOff |
+| [OOMKilled](rules/kubernetes.oomkilled.yaml) | Контейнер | Последнее завершение из-за нехватки памяти за 15 минут |
+| [Частые перезапуски](rules/kubernetes.frequent_restarts.yaml) | Контейнер | Как минимум 3 перезапуска за 15 минут |
+| [Загрузка образа](rules/kubernetes.image_pull_failed.yaml) | Контейнер | ErrImagePull и ImagePullBackOff |
+| [Ошибка запуска](rules/kubernetes.container_start_failed.yaml) | Контейнер | CreateContainerConfigError и CreateContainerError |
+| [NotReady](rules/kubernetes.pod_not_ready.yaml) | Pod | Условие Ready имеет значение false |
+| [Pending](rules/kubernetes.pod_pending.yaml) | Pod | Фаза Pending |
+| [Unschedulable](rules/kubernetes.pod_unschedulable.yaml) | Pod | Планировщик не может назначить Pod на узел |
+| [Ошибка инициализации](rules/kubernetes.init_container_failed.yaml) | Init-контейнер | CrashLoopBackOff, ImagePullBackOff и CreateContainerConfigError |
+| [Зависшее удаление](rules/kubernetes.pod_terminating.yaml) | Pod | С момента запроса на удаление прошло больше 900 секунд |
+| [Failed](rules/kubernetes.pod_failed.yaml) | Pod | Фаза Failed |
 
-Для OOMKilled потребуется учитывать время последнего завершения, чтобы старый инцидент не создавал бесконечный алерт. Для Pending, NotReady и других длительных состояний потребуется учитывать допустимое время старта и штатные переходы жизненного цикла. Проверки init-контейнеров и завершённых либо удаляемых Pod потребуют расширения текущего Kubernetes Provider.
+Пороги задаются в [YAML-правилах](rules). Если указано несколько обязательных причин в `semantic.reasons`, каждая должна быть покрыта хотя бы одним здоровым алертом. Вместе они дают один сценарий. Для Pod без init-контейнеров сценарий инициализации получает SKIPPED.
 
-Для профилей отдельных сервисов можно предусмотреть дополнительные сценарии деградации по CPU, памяти и ephemeral storage. Неприменимый к конкретному сервису сценарий получает SKIPPED. В текущий расчёт Coverage входит только реализованный сценарий `kubernetes.crashloop`.
+Состояния и метрики описаны в [Pod Lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/) и [каталоге kube-state-metrics](https://github.com/kubernetes/kube-state-metrics/blob/main/docs/metrics/workload/pod-metrics.md).
 
 ## Запуск
 
@@ -88,7 +93,7 @@ rules:
 | Scenario | Итог по всем обязательным контейнерам |
 | Coverage | Количество сценариев по статусам и процент подтверждённого покрытия |
 
-Принадлежность Pod к Deployment устанавливается по UID цепочки Pod → ReplicaSet → Deployment через controller ownerReferences. Учитываются регулярные контейнеры в активных Pod.
+Принадлежность Pod к Deployment устанавливается по UID цепочки Pod → ReplicaSet → Deployment через controller ownerReferences. В зависимости от scope проверяются обычные контейнеры, init-контейнеры или Pod. Для Failed и Terminating учитываются активные Pod и соответствующие завершённые либо удаляемые Pod, доступные в момент аудита.
 
 ## Формат YAML
 
@@ -120,7 +125,21 @@ checks:
   - type: alert_health
 ```
 
-Блок `semantic` задаёт исходную метрику, labels состояния отказа и логическое условие. В текущей версии рассматриваются двоичные метрики (0 — нормальное состояние, 1 — отказ). Условие должно различать именно эти значения. Старые YAML с `match.expression: true` и без блока `semantic` автоматически используют исходное определение CrashLoopBackOff.
+Блок `semantic` задаёт метрику, labels и условие. Режим `binary` по умолчанию проверяет различение значений 0 и 1. В прежних правилах CrashLoopBackOff без блока `semantic` действует исходное определение сценария.
+
+Для режимов `increase`, `recent_oom` и `terminating` нужны прямые селекторы и точное совпадение порогов и окон. Поддерживаемые формы выражений для полного профиля
+
+```promql
+increase(kube_pod_container_status_restarts_total[15m]) >= 3
+
+(kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} > 0)
+and on(namespace,pod,container)
+(time() - kube_pod_container_status_last_terminated_timestamp < 900)
+
+time() - kube_pod_deletion_timestamp > 900
+```
+
+Литеральное регулярное выражение в `__name__` распознаётся как точное имя метрики. Когда шаблон может выбрать несколько метрик, совпадение требует дополнительной проверки.
 
 Анализатор распознаёт сценарий по AST MetricsQL с учётом метрики, фильтров, сравнений и преобразований. Имя и labels остаются дополнительными способами сопоставления для существующих правил. Поле `match_method` в JSON показывает источник совпадения: `expression`, `recording_rule`, `name`, `labels` или `expression_hint`. Последний означает, что выражение содержит подходящий селектор, но его полную семантику пока нельзя подтвердить. В этом случае Exists и Scope получают UNKNOWN при отсутствии явного совпадения по имени или labels. Идентификатор соответствует имени файла без расширения.
 
@@ -132,12 +151,12 @@ rules:
   - kubernetes.crashloop
 ```
 
-Загрузчик проверяет структуру YAML, неизвестные поля, повторения ID и обязательные проверки. В текущей версии исполняется только сценарий CrashLoopBackOff. Добавление других сценариев требует реализации соответствующего анализатора.
+Для нового сценария с поддерживаемой семантикой добавьте YAML в каталог и его ID в профиль. Команда `validate` проверяет ссылки, поля, режим, окно, порог и обязательные проверки.
 
 ## Семантика проверок
 
 1. **Exists** — совпадающий алерт найден в загруженных правилах vmalert.
-2. **Scope** — AST MetricsQL подтверждает включение каждого активного регулярного контейнера. Анализируются равенства, отрицания, регулярные выражения и OR-группы селекторов.
+2. **Scope** — анализатор проверяет применимость к каждой требуемой цели с учётом фильтров, регулярных выражений и OR-групп.
 3. **Health** — последнее успешное вычисление алерта и известных recording rules по цепочке находится в интервале `2 × group.interval + 30s`, timestamp и интервал присутствуют.
 
 Поддерживаются прямые выражения вида:
@@ -184,10 +203,11 @@ Coverage = PASS / (PASS + FAIL + UNKNOWN) × 100. При нулевом знам
 ## Границы реализации
 
 - Поддерживается один источник vmalert с одним соответствующим VM datasource.
-- Аудит относится к обнаруженным активным регулярным контейнерам, включая действующие старые ReplicaSet при rollout. Init и ephemeral containers пока вне области.
+- Аудит использует снимок Kubernetes. Удалённые ранее Pod и ephemeral containers вне области. Для двоичных сценариев проверяется условие, длительность `for` пока не оценивается.
 - Для `and` анализатор обнаруживает доказуемую несовместимость labels двух агрегированных векторов. Например, `sum by(namespace)(...{namespace=~"ns1|ns2"}) > 0 and count(...) > 0` даёт FAIL при стандартном сопоставлении. При `on()` или `ignoring(namespace)` такая несовместимость не доказана. Совпадение через `kube_pod_labels` с ключом pod поддерживается отдельно.
 - Остальные join, неоднозначные или неподдерживаемые recording rules, сложные агрегации, bool-сравнения, offset и сложные rollup дают UNKNOWN для обнаруженных кандидатов.
-- При недоступном Kubernetes или vmalert аудит завершается ошибкой с кодом 1. Ошибка дополнительного запроса VM приводит к UNKNOWN по затронутым контейнерам.
+- При ошибке Kubernetes или неполном ответе vmalert CLI возвращает код 1. Ошибка дополнительного запроса VM даёт UNKNOWN для затронутых целей.
+- `--workers` задаёт число параллельных проверок Deployment (по умолчанию 4, допустимо 1–64). Порядок отчёта сохраняется. CLI группирует запросы Pod labels и кеширует успешные ответы VM в пределах одного запуска. `--stats` выводит длительность, число запросов VM, попадания в кеш и ошибки в stderr.
 - Успешный аудит возвращает код 0 независимо от процента покрытия. Отчёт содержит статусы для дальнейшей обработки.
 - Проверяется конфигурация и последнее вычисление. Фактическое срабатывание при отказе остаётся вне первой версии.
 

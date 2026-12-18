@@ -1,0 +1,18 @@
+id: kubernetes.oomkilled
+name: Recent OOMKilled
+severity: critical
+semantic:
+  metric: kube_pod_container_status_last_terminated_reason
+  mode: recent_oom
+  window: 15m
+  labels:
+    reason: OOMKilled
+  condition:
+    operator: ">"
+    value: 0
+scope:
+  resource: container
+checks:
+  - type: alert_exists
+  - type: alert_scope
+  - type: alert_health

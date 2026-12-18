@@ -22,6 +22,7 @@ func TestAuditEndToEnd(t *testing.T) {
 	var metricsQueried atomic.Bool
 	var podLabelsQueried atomic.Bool
 	var emptyInventory atomic.Bool
+	var multiple atomic.Bool
 	var selectorQueried atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -31,6 +32,10 @@ func TestAuditEndToEnd(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/apis/apps/v1/namespaces/production/deployments":
+			if multiple.Load() {
+				fmt.Fprint(w, `{"apiVersion":"apps/v1","kind":"DeploymentList","items":[{"metadata":{"name":"zz","namespace":"production","uid":"dep2"}},{"metadata":{"name":"payment","namespace":"production","uid":"dep1"}}]}`)
+				return
+			}
 			switch r.URL.Query().Get("labelSelector") {
 			case "":
 			case "team=payments":
@@ -41,12 +46,25 @@ func TestAuditEndToEnd(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"apiVersion":"apps/v1","kind":"DeploymentList","items":[{"metadata":{"name":"payment","namespace":"production","uid":"dep1"},"spec":{"replicas":1}}]}`)
 		case "/apis/apps/v1/namespaces/production/replicasets":
+			if multiple.Load() {
+				fmt.Fprint(w, `{"apiVersion":"apps/v1","kind":"ReplicaSetList","items":[{"metadata":{"uid":"rs1","ownerReferences":[{"kind":"Deployment","uid":"dep1","controller":true}]}},{"metadata":{"uid":"rs2","ownerReferences":[{"kind":"Deployment","uid":"dep2","controller":true}]}}]}`)
+				return
+			}
 			if r.URL.Query().Get("labelSelector") != "" {
 				http.Error(w, "ReplicaSet must be resolved by ownership", http.StatusBadRequest)
 				return
 			}
 			fmt.Fprint(w, `{"apiVersion":"apps/v1","kind":"ReplicaSetList","items":[{"metadata":{"uid":"rs1","ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"payment","uid":"dep1","controller":true}]}}]}`)
 		case "/api/v1/namespaces/production/pods":
+			if multiple.Load() {
+				fmt.Fprint(w, `{"apiVersion":"v1","kind":"PodList","items":[
+					{"metadata":{"name":"payment-123","ownerReferences":[{"kind":"ReplicaSet","uid":"rs1","controller":true}]},"spec":{"containers":[{"name":"app"}],"initContainers":[{"name":"init"}]}},
+					{"metadata":{"name":"zz-123","ownerReferences":[{"kind":"ReplicaSet","uid":"rs2","controller":true}]},"spec":{"containers":[{"name":"app"}]}},
+					{"metadata":{"name":"old","ownerReferences":[{"kind":"ReplicaSet","uid":"rs1","controller":true}]},"status":{"phase":"Failed"}},
+					{"metadata":{"name":"deleting","deletionTimestamp":"2026-01-01T00:00:00Z","ownerReferences":[{"kind":"ReplicaSet","uid":"rs1","controller":true}]}}
+				]}`)
+				return
+			}
 			if r.URL.Query().Get("labelSelector") != "" {
 				http.Error(w, "Pod must be resolved by ownership", http.StatusBadRequest)
 				return
@@ -63,11 +81,11 @@ func TestAuditEndToEnd(t *testing.T) {
 		case "/api/v1/query":
 			if strings.HasPrefix(r.URL.Query().Get("query"), "kube_pod_labels{") {
 				podLabelsQueried.Store(true)
-				fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"kube_pod_labels","namespace":"production","pod":"payment-123","label_kth_pro_devops_team":"payments"}}]}}`)
+				fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"value":[1700000000,"1"],"metric":{"__name__":"kube_pod_labels","namespace":"production","pod":"payment-123","label_kth_pro_devops_team":"payments"}}]}}`)
 				return
 			}
 			metricsQueried.Store(true)
-			fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"kube_pod_container_status_waiting_reason","namespace":"production","pod":"payment-123","container":"app","reason":"CrashLoopBackOff","team":"payments"}},{"metric":{"__name__":"kube_pod_container_status_waiting_reason","namespace":"production","pod":"payment-123","container":"sidecar","reason":"CrashLoopBackOff","team":"payments"}}]}}`)
+			fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"value":[1700000000,"1"],"metric":{"__name__":"kube_pod_container_status_waiting_reason","namespace":"production","pod":"payment-123","container":"app","reason":"CrashLoopBackOff","team":"payments"}},{"value":[1700000000,"1"],"metric":{"__name__":"kube_pod_container_status_waiting_reason","namespace":"production","pod":"payment-123","container":"sidecar","reason":"CrashLoopBackOff","team":"payments"}}]}}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -96,6 +114,24 @@ func TestAuditEndToEnd(t *testing.T) {
 	if selectorQueried.Load() {
 		t.Fatal("default profile should not select labels")
 	}
+	multiple.Store(true)
+	fullArgs := append([]string{}, args[:len(args)-1]...)
+	fullArgs = append(fullArgs, "../../profiles/kubernetes-full.yaml", "--stats", "--workers", "2")
+	stdout.Reset()
+	if err := run(context.Background(), fullArgs, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	var fullReports []domain.Report
+	if err := json.Unmarshal(stdout.Bytes(), &fullReports); err != nil {
+		t.Fatal(err)
+	}
+	if len(fullReports) != 2 || fullReports[0].Workload.Name != "payment" || len(fullReports[0].Scenarios) != 11 ||
+		len(fullReports[0].Workload.FailedPods) != 1 || len(fullReports[0].Workload.DeletingPods) != 1 ||
+		fullReports[0].Coverage.Skipped != 0 || fullReports[1].Coverage.Skipped != 1 ||
+		!strings.Contains(stderr.String(), "vm_requests=2 cache_hits=2") {
+		t.Fatalf("unexpected full results: %s %s", stderr.String(), stdout.String())
+	}
+	multiple.Store(false)
 	profile := filepath.Join(t.TempDir(), "profile.yaml")
 	if err := os.WriteFile(profile, []byte("name: payments\nlabel_selector: 'team=payments'\nrules: [kubernetes.crashloop]\n"), 0600); err != nil {
 		t.Fatal(err)

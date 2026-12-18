@@ -3,7 +3,9 @@ package engine
 import (
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
+	"strings"
 
 	"alertcov/internal/domain"
 	"github.com/VictoriaMetrics/metricsql"
@@ -38,11 +40,41 @@ func sourceLabels(semantic domain.SemanticSpec) map[string]string {
 
 func exactMetricName(group []metricsql.LabelFilter) string {
 	for _, filter := range group {
-		if filter.Label == "__name__" && !filter.IsNegative && !filter.IsRegexp {
+		if filter.Label != "__name__" || filter.IsNegative {
+			continue
+		}
+		if !filter.IsRegexp {
 			return filter.Value
+		}
+		// An anchored literal is as precise as an equality matcher. A pattern
+		// which could include other, non-binary metrics needs separate evidence.
+		pattern := strings.TrimPrefix(strings.TrimSuffix(filter.Value, "$"), "^")
+		if re, err := regexp.Compile(pattern); err == nil {
+			if literal, complete := re.LiteralPrefix(); complete {
+				return literal
+			}
 		}
 	}
 	return ""
+}
+
+func possibleSource(group []metricsql.LabelFilter, semantic domain.SemanticSpec) bool {
+	for _, filter := range group {
+		if filter.Label == "__name__" && !filter.IsNegative {
+			labels := sourceLabels(semantic)
+			if len(semantic.Alternatives) == 0 {
+				return evalFilters(group, labels, false) != domain.Fail
+			}
+			for _, reason := range semantic.Alternatives {
+				labels["reason"] = reason
+				if evalFilters(group, labels, false) != domain.Fail {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return false
 }
 
 func containsSource(expr metricsql.Expr, semantic domain.SemanticSpec, recordings recordingIndex, visited map[string]bool) bool {
@@ -54,11 +86,9 @@ func containsSource(expr metricsql.Expr, semantic domain.SemanticSpec, recording
 		}
 		for _, group := range m.LabelFilterss {
 			name := exactMetricName(group)
-			if name == semantic.Metric {
-				found = evalFilters(group, sourceLabels(semantic), false) != domain.Fail
-				if found {
-					return
-				}
+			if possibleSource(group, semantic) {
+				found = true
+				return
 			}
 			if visited[name] {
 				continue
@@ -75,15 +105,70 @@ func containsSource(expr metricsql.Expr, semantic domain.SemanticSpec, recording
 	return found
 }
 
-// analyzeCondition proves that the comparison rejects zero and detects a single
-// positive sample, accounting for whether upstream sums can exceed one.
 func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
 	b, ok := expr.(*metricsql.BinaryOpExpr)
 	if !ok || b.Bool {
 		return semanticAnalysis{}, fmt.Errorf("unsupported alert condition")
 	}
 	if b.Op == "and" {
+		if semantic.Mode == "recent_oom" && b.GroupModifier.Op == "on" && slices.Contains(b.GroupModifier.Args, "container") {
+			return analyzeRecentOOM(b, semantic, recordings, stack)
+		}
 		return analyzePodLabelAnd(b, semantic, recordings, stack, true)
+	}
+	operand, condition, err := comparison(b)
+	if err != nil {
+		return semanticAnalysis{}, err
+	}
+	switch semantic.Mode {
+	case "increase", "terminating":
+		return analyzeTimedMetric(operand, condition, semantic, recordings, stack)
+	case "recent_oom":
+		return semanticAnalysis{}, fmt.Errorf("last OOM reason requires a matching recent termination timestamp")
+	case "", "binary":
+		// Compare both possible inputs. A sum may also produce values above one.
+	default:
+		return semanticAnalysis{}, fmt.Errorf("unsupported semantic mode %q", semantic.Mode)
+	}
+	if condition.Matches(0) != semantic.Condition.Matches(0) || condition.Matches(1) != semantic.Condition.Matches(1) {
+		return semanticAnalysis{}, fmt.Errorf("comparison does not detect the configured failure state")
+	}
+	result, err := traceMetric(operand, semantic, recordings, stack)
+	if err != nil {
+		return result, err
+	}
+	if includesHealthyState(result.selector, semantic) {
+		return semanticAnalysis{}, fmt.Errorf("selector also includes a healthy pod state")
+	}
+	if result.mayExceedOne && condition.Operator != ">" && condition.Operator != ">=" && !(condition.Operator == "!=" && condition.Value == 0) {
+		return semanticAnalysis{}, fmt.Errorf("comparison may miss aggregated positive values")
+	}
+	return result, nil
+}
+
+// Phase and readiness emit a series for each possible value. Testing the
+// entire family for >0 would select healthy pods as well as failed ones.
+func includesHealthyState(selector *metricsql.MetricExpr, semantic domain.SemanticSpec) bool {
+	healthy := sourceLabels(semantic)
+	switch semantic.Metric {
+	case "kube_pod_status_phase":
+		healthy["phase"] = "Running"
+	case "kube_pod_status_ready":
+		healthy["condition"] = "true"
+	default:
+		return false
+	}
+	for _, group := range selector.LabelFilterss {
+		if possibleSource(group, semantic) && evalFilters(group, healthy, false) != domain.Fail {
+			return true
+		}
+	}
+	return false
+}
+
+func comparison(b *metricsql.BinaryOpExpr) (metricsql.Expr, domain.Condition, error) {
+	if b.Bool || !metricsql.IsBinaryOpCmp(b.Op) || b.FillLeft != nil || b.FillRight != nil {
+		return nil, domain.Condition{}, fmt.Errorf("unsupported comparison")
 	}
 	operand := b.Left
 	operator := b.Op
@@ -103,20 +188,9 @@ func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordi
 		}
 	}
 	if !ok {
-		return semanticAnalysis{}, fmt.Errorf("unsupported non-scalar comparison")
+		return nil, domain.Condition{}, fmt.Errorf("unsupported non-scalar comparison")
 	}
-	condition := domain.Condition{Operator: operator, Value: num.N}
-	if condition.Matches(0) != semantic.Condition.Matches(0) || condition.Matches(1) != semantic.Condition.Matches(1) {
-		return semanticAnalysis{}, fmt.Errorf("comparison does not detect the configured failure state")
-	}
-	result, err := traceMetric(operand, semantic, recordings, stack)
-	if err != nil {
-		return result, err
-	}
-	if result.mayExceedOne && operator != ">" && operator != ">=" && !(operator == "!=" && num.N == 0) {
-		return semanticAnalysis{}, fmt.Errorf("comparison may miss aggregated positive values")
-	}
-	return result, nil
+	return operand, domain.Condition{Operator: operator, Value: num.N}, nil
 }
 
 func traceMetric(expr metricsql.Expr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
@@ -160,12 +234,22 @@ func traceMetric(expr metricsql.Expr, semantic domain.SemanticSpec, recordings r
 	}
 }
 
-func traceSelector(node *metricsql.MetricExpr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
-	isSource := len(node.LabelFilterss) > 0
+func isDirectSource(node *metricsql.MetricExpr, name string) bool {
 	for _, group := range node.LabelFilterss {
-		isSource = isSource && exactMetricName(group) == semantic.Metric
+		if exactMetricName(group) != name {
+			return false
+		}
+		for _, filter := range group {
+			if filter.Label == "__name__" && evalFilters([]metricsql.LabelFilter{filter}, map[string]string{"__name__": name}, true) != domain.Pass {
+				return false
+			}
+		}
 	}
-	if isSource {
+	return len(node.LabelFilterss) > 0
+}
+
+func traceSelector(node *metricsql.MetricExpr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
+	if isDirectSource(node, semantic.Metric) {
 		if len(recordings[semantic.Metric]) > 0 {
 			return semanticAnalysis{}, fmt.Errorf("source metric %s also has a loaded recording rule", semantic.Metric)
 		}

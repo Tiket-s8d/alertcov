@@ -1,0 +1,15 @@
+id: kubernetes.image_pull_failed
+name: Image pull failure
+severity: critical
+semantic:
+  metric: kube_pod_container_status_waiting_reason
+  reasons: [ErrImagePull, ImagePullBackOff]
+  condition:
+    operator: ">"
+    value: 0
+scope:
+  resource: container
+checks:
+  - type: alert_exists
+  - type: alert_scope
+  - type: alert_health

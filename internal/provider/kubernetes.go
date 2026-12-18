@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 
 	"alertcov/internal/domain"
@@ -63,9 +64,6 @@ func Workloads(ctx context.Context, kubeconfig, namespace, cluster, labelSelecto
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if pod.DeletionTimestamp != nil || pod.Status.Phase == "Succeeded" || pod.Status.Phase == "Failed" {
-			continue
-		}
 		owner := metav1.GetControllerOf(pod)
 		if owner == nil || owner.Kind != "ReplicaSet" {
 			continue
@@ -74,18 +72,35 @@ func Workloads(ctx context.Context, kubeconfig, namespace, cluster, labelSelecto
 		if !ok {
 			continue
 		}
+		w := &result[deployment]
+		if pod.DeletionTimestamp != nil {
+			w.DeletingPods = append(w.DeletingPods, pod.Name)
+		}
+		if pod.Status.Phase == "Failed" {
+			w.FailedPods = append(w.FailedPods, pod.Name)
+		}
+		if pod.DeletionTimestamp != nil || pod.Status.Phase == "Failed" || pod.Status.Phase == "Succeeded" {
+			continue
+		}
+		for _, container := range pod.Spec.InitContainers {
+			w.InitContainers = append(w.InitContainers, domain.Container{Pod: pod.Name, Name: container.Name, Init: true})
+		}
 		for _, container := range pod.Spec.Containers {
 			result[deployment].Containers = append(result[deployment].Containers, domain.Container{Pod: pod.Name, Name: container.Name})
 		}
 	}
 	for i := range result {
-		sort.Slice(result[i].Containers, func(a, b int) bool {
-			x, y := result[i].Containers[a], result[i].Containers[b]
-			if x.Pod != y.Pod {
-				return x.Pod < y.Pod
-			}
-			return x.Name < y.Name
-		})
+		slices.Sort(result[i].FailedPods)
+		slices.Sort(result[i].DeletingPods)
+		for _, targets := range [][]domain.Container{result[i].Containers, result[i].InitContainers} {
+			sort.Slice(targets, func(a, b int) bool {
+				x, y := targets[a], targets[b]
+				if x.Pod != y.Pod {
+					return x.Pod < y.Pod
+				}
+				return x.Name < y.Name
+			})
+		}
 	}
 	sort.Slice(result, func(i, j int) bool {
 		if result[i].Namespace != result[j].Namespace {

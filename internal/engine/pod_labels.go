@@ -61,8 +61,41 @@ func analyzePodLabelAnd(b *metricsql.BinaryOpExpr, semantic domain.SemanticSpec,
 	return result, nil
 }
 
-// Query labels independently of crashloop samples. This proves team membership
-// even when the failure metric has never had a positive value.
+// PreparePodBatches shares bounded queries across workloads in a namespace.
+// Build the index once before starting workers. Only matching gates issue reads.
+func (e *Engine) PreparePodBatches(workloads []domain.Workload) {
+	names := map[string][]string{}
+	for _, w := range workloads {
+		for _, c := range w.Containers {
+			names[w.Namespace] = append(names[w.Namespace], c.Pod)
+		}
+		names[w.Namespace] = append(names[w.Namespace], w.FailedPods...)
+		names[w.Namespace] = append(names[w.Namespace], w.DeletingPods...)
+	}
+	e.podBatches = make(map[string]string)
+	for ns, pods := range names {
+		sort.Strings(pods)
+		pods = slices.Compact(pods)
+		for len(pods) > 0 {
+			size := 0
+			var patterns []string
+			for _, pod := range pods {
+				if size >= 3000 || len(patterns) >= 64 {
+					break
+				}
+				pattern := regexp.QuoteMeta(pod)
+				size += len(pattern) + 1
+				patterns = append(patterns, pattern)
+			}
+			batch := strings.Join(patterns, "|")
+			for _, pod := range pods[:len(patterns)] {
+				e.podBatches[ns+"/"+pod] = batch
+			}
+			pods = pods[len(patterns):]
+		}
+	}
+}
+
 func (e Engine) applyPodLabelGate(ctx context.Context, w domain.Workload, gate podLabelGate, result []domain.Status) string {
 	pods := map[string]bool{}
 	for i, c := range w.Containers {
@@ -73,32 +106,41 @@ func (e Engine) applyPodLabelGate(ctx context.Context, w domain.Workload, gate p
 	if len(pods) == 0 {
 		return "pod-label matching: no eligible pods"
 	}
-	patterns := make([]string, 0, len(pods))
+	batches := map[string][]string{}
 	for pod := range pods {
-		patterns = append(patterns, regexp.QuoteMeta(pod))
-	}
-	sort.Strings(patterns)
-	query := "kube_pod_labels{pod=~" + strconv.Quote(strings.Join(patterns, "|"))
-	if gate.matchNamespace {
-		query += ",namespace=" + strconv.Quote(w.Namespace)
-	}
-	query += "} == 1"
-	matching := make(map[string]domain.Status, len(pods))
-	var rows []map[string]string
-	var queryErr error
-	if e.Metrics == nil {
-		queryErr = fmt.Errorf("VictoriaMetrics unavailable")
-	} else {
-		rows, queryErr = e.Metrics.QueryLabels(ctx, query, e.Now)
-	}
-	counts := map[domain.Status]int{}
-	for pod := range pods {
-		status := domain.Unknown
-		if queryErr == nil {
-			status = e.podLabelStatus(w, pod, gate, rows)
+		pattern := e.podBatches[w.Namespace+"/"+pod]
+		if pattern == "" {
+			pattern = regexp.QuoteMeta(pod)
 		}
-		matching[pod] = status
-		counts[status]++
+		batches[pattern] = append(batches[pattern], pod)
+	}
+	matching := make(map[string]domain.Status, len(pods))
+	counts := map[domain.Status]int{}
+	var queryErr error
+	for pattern, batch := range batches {
+		query := "kube_pod_labels{pod=~" + strconv.Quote(pattern)
+		if gate.matchNamespace {
+			query += ",namespace=" + strconv.Quote(w.Namespace)
+		}
+		query += "} == 1"
+		var rows []map[string]string
+		var err error
+		if e.Metrics == nil {
+			err = fmt.Errorf("VictoriaMetrics unavailable")
+		} else {
+			rows, err = e.Metrics.QueryLabels(ctx, query, e.Now)
+		}
+		if err != nil {
+			queryErr = err
+		}
+		for _, pod := range batch {
+			status := domain.Unknown
+			if err == nil {
+				status = e.podLabelStatus(w, pod, gate, rows)
+			}
+			matching[pod] = status
+			counts[status]++
+		}
 	}
 	for i, c := range w.Containers {
 		if result[i] == domain.Fail {

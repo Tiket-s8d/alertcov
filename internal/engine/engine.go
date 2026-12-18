@@ -18,6 +18,7 @@ type MetricReader interface {
 }
 
 type Engine struct {
+	podBatches   map[string]string
 	Metrics      MetricReader
 	ClusterLabel string
 	Now          time.Time
@@ -203,7 +204,7 @@ func (e Engine) sourceScope(ctx context.Context, w domain.Workload, a MatchedAle
 			if row["namespace"] != w.Namespace || row["pod"] != c.Pod || row["container"] != c.Name {
 				continue
 			}
-			valid := row["__name__"] == a.semantic.Metric
+			valid := row["__name__"] == a.semantic.Metric && (c.Reason == "" || row["reason"] == c.Reason)
 			for key, value := range a.semantic.Labels {
 				valid = valid && row[key] == value
 			}
@@ -224,6 +225,9 @@ func (e Engine) sourceScope(ctx context.Context, w domain.Workload, a MatchedAle
 
 func (e Engine) labels(w domain.Workload, c domain.Container, semantic domain.SemanticSpec) map[string]string {
 	labels := sourceLabels(semantic)
+	if c.Reason != "" {
+		labels["reason"] = c.Reason
+	}
 	labels["namespace"], labels["pod"], labels["container"] = w.Namespace, c.Pod, c.Name
 	if e.ClusterLabel != "" {
 		labels[e.ClusterLabel] = w.Cluster
@@ -246,6 +250,12 @@ func summarize(statuses []domain.Status) domain.Status {
 
 func (e Engine) Evaluate(ctx context.Context, w domain.Workload, r domain.Rule, alerts []MatchedAlert) domain.Scenario {
 	s := domain.Scenario{RuleID: r.ID, Severity: r.Severity, Candidates: []domain.Candidate{}}
+	active := len(w.Containers)
+	w.Containers = targetsFor(w, r)
+	if r.Scope.Resource == "init_container" && active > 0 && len(w.Containers) == 0 {
+		s.Status, s.Reason = domain.Skipped, "no init containers in active pods"
+		return s
+	}
 	if len(w.Containers) == 0 {
 		s.Status, s.Reason = domain.Unknown, "no active regular containers were discovered"
 		if w.Replicas == 0 {
@@ -296,17 +306,21 @@ func (e Engine) Evaluate(ctx context.Context, w domain.Workload, r domain.Rule, 
 	}
 	if len(s.Candidates) == 0 {
 		s.Status, s.Reason = domain.Fail, "no matching loaded alert"
-		s.Candidates = append(s.Candidates, domain.Candidate{Checks: []domain.Check{{Type: domain.Exists, Status: domain.Fail, Reason: s.Reason}, {Type: domain.Scope, Status: domain.Unknown, Reason: "no candidate"}, {Type: domain.Health, Status: domain.Unknown, Reason: "no candidate"}}})
+		missing := domain.Candidate{Checks: []domain.Check{{Type: domain.Exists, Status: domain.Fail, Reason: s.Reason}, {Type: domain.Scope, Status: domain.Unknown, Reason: "no candidate"}, {Type: domain.Health, Status: domain.Unknown, Reason: "no candidate"}}}
+		for _, target := range w.Containers {
+			missing.Targets = append(missing.Targets, domain.TargetFinding{Container: target, Scope: domain.Unknown})
+		}
+		s.Candidates = append(s.Candidates, missing)
 		return s
 	}
 	s.Status = summarize(combined)
 	for i, status := range combined {
 		if status != domain.Pass {
-			s.Reason += fmt.Sprintf("%s/%s=%s; ", w.Containers[i].Pod, w.Containers[i].Name, status)
+			s.Reason += fmt.Sprintf("%s=%s; ", w.Containers[i].String(), status)
 		}
 	}
 	if s.Status == domain.Pass {
-		s.Reason = "every active regular container has a matching healthy alert"
+		s.Reason = "every required target has a matching healthy alert"
 	}
 	return s
 }

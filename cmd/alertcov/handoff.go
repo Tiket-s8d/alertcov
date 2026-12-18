@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,34 +15,127 @@ import (
 
 const handoffTitle = "# Задачи по результатам аудита alertcov\n"
 
-func actionFor(s domain.Scenario) string {
-	if s.Status == domain.Unknown {
-		return "Уточнить покрытие. Проверь наличие Pod, данные метрик, фильтры и сведения о вычислении. Создание алерта требует подтверждённого пробела."
+// Lower priorities win for a single target. Preserve existing coverage before
+// considering changes to selectors that could affect other teams.
+type remedy int
+
+const (
+	covered remedy = iota
+	investigate
+	restoreHealth
+	adjustScope
+	repairBoth
+	checkPrerequisites
+	checkMissing
+)
+
+var instructions = map[remedy]string{
+	investigate:        "Уточнить покрытие. Проверь метрики, фильтры и сведения о вычислении до изменения правил.",
+	restoreHealth:      "Восстановить вычисление алерта и проверить зависимые recording rules.",
+	adjustScope:        "Исправить область действия. Проверь селекторы и принадлежность к команде.",
+	repairBoth:         "Восстановить вычисление и исправить область действия выбранного правила.",
+	checkPrerequisites: "Проверить применимость правила и недостающие данные перед исправлением обнаруженной ошибки.",
+	checkMissing:       "Найти правило в исходниках и проверить загрузку в vmalert. Добавить алерт только при отсутствии эквивалентного правила.",
+}
+
+func targetRemedy(scope, health, exists domain.Status) remedy {
+	switch {
+	case exists == domain.Fail:
+		return checkMissing
+	case (scope == domain.Fail || health == domain.Fail) && (scope == domain.Unknown || health == domain.Unknown || exists == domain.Unknown):
+		return checkPrerequisites
+	case exists == domain.Unknown:
+		return investigate
+	case scope == domain.Pass && health == domain.Pass:
+		return covered
+	case scope == domain.Pass && health == domain.Fail:
+		return restoreHealth
+	case scope == domain.Fail && health == domain.Pass:
+		return adjustScope
+	case scope == domain.Fail && health == domain.Fail:
+		return repairBoth
+	default:
+		return investigate
 	}
-	scope, health := false, false
-	for _, candidate := range s.Candidates {
+}
+
+type recommendation struct {
+	action    remedy
+	candidate int
+}
+
+func actionFor(s domain.Scenario) string {
+	// Aggregate scope can be FAIL even when the candidate covers this Pod.
+	best := make(map[string][]recommendation)
+	for i, candidate := range s.Candidates {
+		checks := make(map[domain.CheckType]domain.Status)
 		for _, check := range candidate.Checks {
-			if check.Status != domain.Fail {
-				continue
+			checks[check.Type] = check.Status
+		}
+		targets := candidate.Targets
+		if len(targets) == 0 {
+			targets = []domain.TargetFinding{{Scope: checks[domain.Scope]}}
+		}
+		for _, target := range targets {
+			key := target.Pod
+			if target.Name != "" {
+				key += "/" + target.Name
 			}
-			switch check.Type {
-			case domain.Exists:
-				return "Найти правило в исходниках и проверить загрузку в vmalert. Если эквивалентного правила нет, добавить его."
-			case domain.Scope:
-				scope = true
-			case domain.Health:
-				health = true
+			if target.Reason != "" {
+				key += fmt.Sprintf(" (reason=%q)", target.Reason)
+			}
+			action := targetRemedy(target.Scope, checks[domain.Health], checks[domain.Exists])
+			if s.Status == domain.Unknown && action != covered {
+				action = investigate
+			}
+			if previous := best[key]; len(previous) == 0 || action < previous[0].action {
+				best[key] = []recommendation{{action, i}}
+			} else if action == previous[0].action && action != covered {
+				best[key] = append(previous, recommendation{action, i})
 			}
 		}
 	}
-	switch {
-	case scope && health:
-		return "Проверить область действия и восстановить вычисление подходящих правил."
-	case health:
-		return "Восстановить вычисление алерта и проверить зависимые recording rules."
-	default:
-		return "Исправить область действия. Проверь селекторы, фильтр команды и сопоставление labels для исключённых контейнеров."
+	// Break ties in favour of the same fix for as many targets as possible.
+	benefit := make(map[recommendation]int)
+	for _, options := range best {
+		for _, option := range options {
+			benefit[option]++
+		}
 	}
+	groups := make(map[recommendation][]string)
+	for target, options := range best {
+		rec := options[0]
+		if rec.action == covered {
+			continue
+		}
+		for _, option := range options[1:] {
+			if benefit[option] > benefit[rec] {
+				rec = option
+			}
+		}
+		groups[rec] = append(groups[rec], target)
+	}
+	var lines []string
+	for rec, targets := range groups {
+		slices.Sort(targets)
+		status := domain.Fail
+		if rec.action == investigate {
+			status = domain.Unknown
+		}
+		line := fmt.Sprintf("- **%s** %s", status, instructions[rec.action])
+		if candidate := s.Candidates[rec.candidate]; candidate.Alert != "" {
+			line += fmt.Sprintf(" Кандидат №%d (%q, группа %q).", rec.candidate+1, candidate.Alert, candidate.Group)
+		}
+		if targets[0] != "" {
+			line += " Цели — " + strings.Join(targets, ", ") + "."
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		return instructions[investigate]
+	}
+	slices.Sort(lines)
+	return strings.Join(lines, "\n")
 }
 
 func renderHandoff(reports []domain.Report, rules []domain.Rule, profile domain.Profile, now time.Time) []byte {
@@ -71,12 +165,22 @@ func renderHandoff(reports []domain.Report, rules []domain.Rule, profile domain.
 			rule := byID[s.RuleID]
 			sem := rule.SemanticDefinition()
 			fmt.Fprintf(&doc, "\n## %s · %s/%s · %s\n\n%s\n", s.Status, w.Namespace, w.Name, s.RuleID, actionFor(s))
+			doc.WriteString("\n### Данные аудита\n")
 			// Indented JSON keeps multiline expressions and error messages inside the evidence block.
 			evidence := map[string]any{
 				"cluster": w.Cluster, "namespace": w.Namespace, "kind": w.Kind, "name": w.Name, "uid": w.UID,
-				"containers": w.Containers, "scenario": s, "expected_metric": sem.Metric, "expected_labels": sem.Labels,
+				"scenario": s, "expected_metric": sem.Metric, "expected_labels": sem.Labels,
 				"expected_condition": fmt.Sprintf("%s %g", sem.Condition.Operator, sem.Condition.Value),
 				"resource":           rule.Scope.Resource,
+			}
+			if sem.Mode != "" {
+				evidence["mode"] = sem.Mode
+			}
+			if sem.Window != "" {
+				evidence["window"] = sem.Window
+			}
+			if len(sem.Alternatives) > 0 {
+				evidence["required_reasons"] = sem.Alternatives
 			}
 			encoded, _ := json.MarshalIndent(evidence, "    ", "  ")
 			fmt.Fprintf(&doc, "\n    %s\n", encoded)

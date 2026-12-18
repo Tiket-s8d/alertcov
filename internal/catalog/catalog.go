@@ -3,10 +3,12 @@ package catalog
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"alertcov/internal/domain"
 	"gopkg.in/yaml.v3"
@@ -67,8 +69,16 @@ func validate(id string, r domain.Rule) error {
 	if r.ID != id || r.Name == "" || r.Severity == "" {
 		return fmt.Errorf("%s: ID, name and severity are required", id)
 	}
-	if id != "kubernetes.crashloop" || r.Scope.Resource != "container" {
-		return fmt.Errorf("%s: unsupported scenario or resource", id)
+	switch r.Scope.Resource {
+	case "container", "init_container", "pod":
+	default:
+		return fmt.Errorf("%s: unsupported resource %q", id, r.Scope.Resource)
+	}
+	if r.Scope.Include != "" && (r.Scope.Resource != "pod" || (r.Scope.Include != "failed" && r.Scope.Include != "deleting")) {
+		return fmt.Errorf("%s: invalid scope.include", id)
+	}
+	if r.Semantic == nil && id != "kubernetes.crashloop" {
+		return fmt.Errorf("%s: semantic definition required", id)
 	}
 	if len(r.Match.AlertNames) == 0 && len(r.Match.Labels) == 0 && !r.MatchesExpression() {
 		return fmt.Errorf("%s: at least one matcher is required", id)
@@ -82,8 +92,8 @@ func validate(id string, r domain.Rule) error {
 			return fmt.Errorf("%s: invalid semantic label %q", id, key)
 		}
 	}
-	if sem.Condition.Matches(0) || !sem.Condition.Matches(1) {
-		return fmt.Errorf("%s: semantic condition must detect a binary metric changing from 0 to 1", id)
+	if err := validateSemantic(sem); err != nil {
+		return fmt.Errorf("%s: %w", id, err)
 	}
 	for _, name := range r.Match.AlertNames {
 		if strings.TrimSpace(name) == "" {
@@ -104,6 +114,49 @@ func validate(id string, r domain.Rule) error {
 	}
 	if len(required) != 0 {
 		return fmt.Errorf("%s: all three checks are required", id)
+	}
+	return nil
+}
+
+func validateSemantic(s domain.SemanticSpec) error {
+	if _, ok := s.Labels["reason"]; ok && len(s.Alternatives) > 0 {
+		return fmt.Errorf("choose either reasons or labels.reason")
+	}
+	seen := map[string]bool{}
+	for _, reason := range s.Alternatives {
+		if strings.TrimSpace(reason) == "" || seen[reason] {
+			return fmt.Errorf("empty or duplicate reason %q", reason)
+		}
+		seen[reason] = true
+	}
+	if s.Mode == "recent_oom" || s.Mode == "increase" {
+		window, err := time.ParseDuration(s.Window)
+		if err != nil || window < time.Second {
+			return fmt.Errorf("positive window of at least 1s required")
+		}
+	} else if s.Window != "" {
+		return fmt.Errorf("unexpected window for mode %q", s.Mode)
+	}
+	c := s.Condition
+	if math.IsNaN(c.Value) || math.IsInf(c.Value, 0) {
+		return fmt.Errorf("invalid threshold")
+	}
+	switch s.Mode {
+	case "recent_oom":
+		if s.Labels["reason"] != "OOMKilled" {
+			return fmt.Errorf("recent_oom requires reason OOMKilled")
+		}
+		fallthrough
+	case "", "binary":
+		if c.Matches(0) || !c.Matches(1) {
+			return fmt.Errorf("condition must detect 1 and reject 0")
+		}
+	case "increase", "terminating":
+		if (c.Operator != ">" && c.Operator != ">=") || c.Value <= 0 {
+			return fmt.Errorf("expected a positive threshold with > or >=")
+		}
+	default:
+		return fmt.Errorf("unsupported mode %q", s.Mode)
 	}
 	return nil
 }

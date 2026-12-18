@@ -1,0 +1,14 @@
+name: kubernetes-full
+label_selector: ""
+rules:
+  - kubernetes.crashloop
+  - kubernetes.oomkilled
+  - kubernetes.frequent_restarts
+  - kubernetes.image_pull_failed
+  - kubernetes.container_start_failed
+  - kubernetes.pod_not_ready
+  - kubernetes.pod_pending
+  - kubernetes.pod_unschedulable
+  - kubernetes.init_container_failed
+  - kubernetes.pod_terminating
+  - kubernetes.pod_failed

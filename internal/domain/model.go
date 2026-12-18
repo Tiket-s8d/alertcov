@@ -35,9 +35,12 @@ type Condition struct {
 }
 
 type SemanticSpec struct {
-	Metric    string            `yaml:"metric"`
-	Labels    map[string]string `yaml:"labels"`
-	Condition Condition         `yaml:"condition"`
+	Mode         string            `yaml:"mode"`
+	Window       string            `yaml:"window"`
+	Alternatives []string          `yaml:"reasons"`
+	Metric       string            `yaml:"metric"`
+	Labels       map[string]string `yaml:"labels"`
+	Condition    Condition         `yaml:"condition"`
 }
 
 type Rule struct {
@@ -48,6 +51,7 @@ type Rule struct {
 	Semantic *SemanticSpec `yaml:"semantic"`
 	Scope    struct {
 		Resource string `yaml:"resource"`
+		Include  string `yaml:"include"`
 	} `yaml:"scope"`
 	Checks []CheckSpec `yaml:"checks"`
 }
@@ -94,19 +98,35 @@ type Profile struct {
 }
 
 type Container struct {
-	Pod  string `json:"pod"`
-	Name string `json:"name"`
+	Init   bool   `json:"init,omitempty"`
+	Reason string `json:"reason,omitempty"`
+	Pod    string `json:"pod"`
+	Name   string `json:"name"`
 }
 
 type Workload struct {
-	Cluster    string            `json:"cluster"`
-	Namespace  string            `json:"namespace"`
-	Kind       string            `json:"kind"`
-	Name       string            `json:"name"`
-	UID        string            `json:"uid"`
-	Labels     map[string]string `json:"labels,omitempty"`
-	Replicas   int32             `json:"replicas"`
-	Containers []Container       `json:"containers"`
+	InitContainers []Container       `json:"init_containers,omitempty"`
+	FailedPods     []string          `json:"failed_pods,omitempty"`
+	DeletingPods   []string          `json:"deleting_pods,omitempty"`
+	Cluster        string            `json:"cluster"`
+	Namespace      string            `json:"namespace"`
+	Kind           string            `json:"kind"`
+	Name           string            `json:"name"`
+	UID            string            `json:"uid"`
+	Labels         map[string]string `json:"labels,omitempty"`
+	Replicas       int32             `json:"replicas"`
+	Containers     []Container       `json:"containers"`
+}
+
+func (c Container) String() string {
+	name := c.Pod
+	if c.Name != "" {
+		name += "/" + c.Name
+	}
+	if c.Reason != "" {
+		name += " [" + c.Reason + "]"
+	}
+	return name
 }
 
 type Alert struct {

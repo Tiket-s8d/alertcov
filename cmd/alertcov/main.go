@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -56,6 +57,8 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 		f.StringVar(&handoff, "handoff", "", "write Markdown tasks for an agent to this file")
 	}
 	timeout := f.Duration("timeout", 2*time.Minute, "overall audit timeout")
+	workers := f.Int("workers", 4, "maximum concurrent workload checks")
+	stats := f.Bool("stats", false, "print audit duration and VictoriaMetrics query counts to stderr")
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -79,6 +82,9 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	if *timeout <= 0 {
 		return fmt.Errorf("timeout must be positive")
 	}
+	if *workers < 1 || *workers > 64 {
+		return fmt.Errorf("workers must be between 1 and 64")
+	}
 	if *clusterLabel != "" {
 		if *cluster == "" || !regexp.MustCompile("^[a-zA-Z_][a-zA-Z0-9_]*$").MatchString(*clusterLabel) {
 			return fmt.Errorf("valid --cluster and --cluster-label required")
@@ -94,6 +100,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 			}
 		}
 	}
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 	workloads, err := provider.Workloads(ctx, *kubeconfig, *namespace, *cluster, profile.LabelSelector)
@@ -104,23 +111,41 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("load vmalert inventory: %w", err)
 	}
-	e := engine.Engine{Metrics: provider.HTTP{Base: *vm, Token: os.Getenv("ALERTCOV_VM_TOKEN")}, ClusterLabel: *clusterLabel, Now: time.Now()}
+	cache := provider.NewQueryCache(provider.HTTP{Base: *vm, Token: os.Getenv("ALERTCOV_VM_TOKEN")})
+	e := engine.Engine{Metrics: cache, ClusterLabel: *clusterLabel, Now: time.Now()}
+	e.PreparePodBatches(workloads)
+	if *stats {
+		defer func() {
+			counts := cache.Stats()
+			fmt.Fprintf(stderr, "workloads=%d rules=%d vm_requests=%d cache_hits=%d vm_errors=%d duration=%s\n", len(workloads), len(rules), counts.Requests, counts.CacheHits, counts.Errors, time.Since(started).Round(time.Millisecond))
+		}()
+	}
 	matches := make(map[string][]engine.MatchedAlert, len(rules))
 	for _, r := range rules {
 		matches[r.ID] = engine.MatchAlerts(r, inventory.Alerts, inventory.Recordings...)
 	}
-	reports := make([]domain.Report, 0, len(workloads))
-	for _, w := range workloads {
-		report := domain.Report{Workload: w, Profile: profile.Name}
-		for _, r := range rules {
-			if err := ctx.Err(); err != nil {
-				return err
+	reports := make([]domain.Report, len(workloads))
+	var wg sync.WaitGroup
+	concurrency := min(*workers, len(workloads))
+	for worker := range concurrency {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := worker; i < len(workloads); i += concurrency {
+				w := workloads[i]
+				report := domain.Report{Workload: w, Profile: profile.Name}
+				for _, r := range rules {
+					if ctx.Err() != nil {
+						return
+					}
+					report.Scenarios = append(report.Scenarios, e.Evaluate(ctx, w, r, matches[r.ID]))
+				}
+				report.Coverage = domain.Calculate(report.Scenarios)
+				reports[i] = report
 			}
-			report.Scenarios = append(report.Scenarios, e.Evaluate(ctx, w, r, matches[r.ID]))
-		}
-		report.Coverage = domain.Calculate(report.Scenarios)
-		reports = append(reports, report)
+		}()
 	}
+	wg.Wait()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -172,7 +197,7 @@ func printTable(out io.Writer, reports []domain.Report, details bool) error {
 					}
 					for _, target := range a.Targets {
 						if target.Scope != domain.Pass {
-							fmt.Fprintf(out, "      %s %s/%s\n", target.Scope, target.Pod, target.Name)
+							fmt.Fprintf(out, "      %s %s\n", target.Scope, target.Container.String())
 						}
 					}
 				}

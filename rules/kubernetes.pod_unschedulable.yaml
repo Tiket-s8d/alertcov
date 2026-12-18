@@ -1,0 +1,14 @@
+id: kubernetes.pod_unschedulable
+name: Pod unschedulable
+severity: critical
+semantic:
+  metric: kube_pod_status_unschedulable
+  condition:
+    operator: ">"
+    value: 0
+scope:
+  resource: pod
+checks:
+  - type: alert_exists
+  - type: alert_scope
+  - type: alert_health

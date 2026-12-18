@@ -1,0 +1,16 @@
+id: kubernetes.pod_pending
+name: Pod pending
+severity: critical
+semantic:
+  metric: kube_pod_status_phase
+  labels:
+    phase: Pending
+  condition:
+    operator: ">"
+    value: 0
+scope:
+  resource: pod
+checks:
+  - type: alert_exists
+  - type: alert_scope
+  - type: alert_health
