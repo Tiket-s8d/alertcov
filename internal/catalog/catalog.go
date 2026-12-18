@@ -9,6 +9,7 @@ import (
 
 	"alertcov/internal/domain"
 	"gopkg.in/yaml.v3"
+	"k8s.io/apimachinery/pkg/labels"
 )
 
 func decode(path string, target any) error {
@@ -37,6 +38,11 @@ func Load(dir, profilePath string) (domain.Profile, []domain.Rule, error) {
 	if strings.TrimSpace(profile.Name) == "" || len(profile.Rules) == 0 {
 		return profile, nil, fmt.Errorf("profile needs a name and rules")
 	}
+	selector, err := labels.Parse(profile.LabelSelector)
+	if err != nil {
+		return profile, nil, fmt.Errorf("%s: invalid label_selector: %w", profilePath, err)
+	}
+	profile.LabelSelector = selector.String()
 	var rules []domain.Rule
 	seen := map[string]bool{}
 	for _, id := range profile.Rules {

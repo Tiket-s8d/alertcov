@@ -25,6 +25,17 @@ go run ./cmd/alertcov audit --namespace production --vmalert http://localhost:88
 
 Для JSON добавьте `--format json`. Без `--namespace` проверяются все namespace. Для отдельного kubeconfig используйте `--kubeconfig path`.
 
+Чтобы проверять только нужные Deployment, укажите `label_selector` в файле профиля `profiles/kubernetes-deployment.yaml`:
+
+```yaml
+name: kubernetes-deployment
+label_selector: "team=payments,environment=production"
+rules:
+  - kubernetes.crashloop
+```
+
+Используется стандартный синтаксис Kubernetes label selector, включая `team in (payments,orders)` и `alerting-enabled`. Селектор применяется к `metadata.labels` Deployment вместе с фильтром namespace. Принадлежащие Deployment ReplicaSet и Pod находятся по ownerReferences. При пустом или отсутствующем поле проверяются все Deployment выбранного namespace. Команда `validate` проверяет синтаксис селектора.
+
 Если API защищены bearer-токенами, задайте переменные окружения `ALERTCOV_VMALERT_TOKEN` и `ALERTCOV_VM_TOKEN`.
 
 По умолчанию предполагается, что выбранные vmalert и VictoriaMetrics относятся к тому же единственному кластеру и tenant, что и kubeconfig. Для общего datasource можно указать `--cluster prod --cluster-label cluster`, если эти labels используются в метриках. Адрес VictoriaMetrics должен соответствовать datasource проверяемого vmalert, включая tenant и фильтры доступа.

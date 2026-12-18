@@ -1,3 +1,6 @@
 name: kubernetes-deployment
+# Kubernetes Deployment metadata labels. Empty means all deployments.
+label_selector: ""
+# Example: label_selector: "team=payments"
 rules:
   - kubernetes.crashloop

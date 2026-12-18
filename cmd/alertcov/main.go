@@ -87,7 +87,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
-	workloads, err := provider.Workloads(ctx, *kubeconfig, *namespace, *cluster)
+	workloads, err := provider.Workloads(ctx, *kubeconfig, *namespace, *cluster, profile.LabelSelector)
 	if err != nil {
 		return err
 	}

@@ -40,8 +40,9 @@ type Rule struct {
 }
 
 type Profile struct {
-	Name  string   `yaml:"name"`
-	Rules []string `yaml:"rules"`
+	Name          string   `yaml:"name"`
+	LabelSelector string   `yaml:"label_selector"`
+	Rules         []string `yaml:"rules"`
 }
 
 type Container struct {

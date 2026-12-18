@@ -19,14 +19,35 @@ import (
 func TestAuditEndToEnd(t *testing.T) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	var metricsQueried atomic.Bool
+	var selectorQueried atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "expected read-only request", http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/apis/apps/v1/namespaces/production/deployments":
+			switch r.URL.Query().Get("labelSelector") {
+			case "":
+			case "team=payments":
+				selectorQueried.Store(true)
+			default:
+				http.Error(w, "unexpected label selector", http.StatusBadRequest)
+				return
+			}
 			fmt.Fprint(w, `{"apiVersion":"apps/v1","kind":"DeploymentList","items":[{"metadata":{"name":"payment","namespace":"production","uid":"dep1"},"spec":{"replicas":1}}]}`)
 		case "/apis/apps/v1/namespaces/production/replicasets":
+			if r.URL.Query().Get("labelSelector") != "" {
+				http.Error(w, "ReplicaSet must be resolved by ownership", http.StatusBadRequest)
+				return
+			}
 			fmt.Fprint(w, `{"apiVersion":"apps/v1","kind":"ReplicaSetList","items":[{"metadata":{"uid":"rs1","ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"payment","uid":"dep1","controller":true}]}}]}`)
 		case "/api/v1/namespaces/production/pods":
+			if r.URL.Query().Get("labelSelector") != "" {
+				http.Error(w, "Pod must be resolved by ownership", http.StatusBadRequest)
+				return
+			}
 			fmt.Fprint(w, `{"apiVersion":"v1","kind":"PodList","items":[{"metadata":{"name":"payment-123","namespace":"production","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"payment-rs","uid":"rs1","controller":true}]},"spec":{"containers":[{"name":"app"},{"name":"sidecar"}]},"status":{"phase":"Running"}}]}`)
 		case "/api/v1/rules":
 			query := `max_over_time(kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff",team="payments"}[5m]) >= 1`
@@ -55,5 +76,29 @@ func TestAuditEndToEnd(t *testing.T) {
 	}
 	if len(reports) != 1 || reports[0].Coverage.Percent == nil || *reports[0].Coverage.Percent != 100 || !metricsQueried.Load() {
 		t.Fatalf("expected complete coverage with VM lookup: %s", stdout.String())
+	}
+	if selectorQueried.Load() {
+		t.Fatal("default profile should not select labels")
+	}
+	profile := filepath.Join(t.TempDir(), "profile.yaml")
+	if err := os.WriteFile(profile, []byte("name: payments\nlabel_selector: 'team=payments'\nrules: [kubernetes.crashloop]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args[len(args)-1] = profile
+	stdout.Reset()
+	if err := run(context.Background(), args, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &reports); err != nil {
+		t.Fatal(err)
+	}
+	if !selectorQueried.Load() || len(reports) != 1 || len(reports[0].Workload.Containers) != 2 || reports[0].Coverage.Percent == nil || *reports[0].Coverage.Percent != 100 {
+		t.Fatalf("expected label-filtered deployment and its unlabeled containers: %s", stdout.String())
+	}
+	if err := os.WriteFile(profile, []byte("name: invalid\nlabel_selector: 'team in ('\nrules: [kubernetes.crashloop]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(context.Background(), []string{"validate", "--rules", "../../rules", "--profile", profile}, &stdout, &stderr); err == nil {
+		t.Fatal("expected validation error for malformed label_selector")
 	}
 }

@@ -13,7 +13,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 )
 
-func Workloads(ctx context.Context, kubeconfig, namespace, cluster string) ([]domain.Workload, error) {
+func Workloads(ctx context.Context, kubeconfig, namespace, cluster, labelSelector string) ([]domain.Workload, error) {
 	loading := clientcmd.NewDefaultClientConfigLoadingRules()
 	loading.ExplicitPath = kubeconfig
 	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loading, &clientcmd.ConfigOverrides{}).ClientConfig()
@@ -28,7 +28,7 @@ func Workloads(ctx context.Context, kubeconfig, namespace, cluster string) ([]do
 	if err != nil {
 		return nil, err
 	}
-	deployments, err := apps.Deployments(namespace).List(ctx, metav1.ListOptions{})
+	deployments, err := apps.Deployments(namespace).List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
 	if err != nil {
 		return nil, fmt.Errorf("deployments: %w", err)
 	}
