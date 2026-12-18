@@ -21,6 +21,7 @@ func TestAuditEndToEnd(t *testing.T) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	var metricsQueried atomic.Bool
 	var podLabelsQueried atomic.Bool
+	var emptyInventory atomic.Bool
 	var selectorQueried atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -52,6 +53,10 @@ func TestAuditEndToEnd(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"apiVersion":"v1","kind":"PodList","items":[{"metadata":{"name":"payment-123","namespace":"production","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"payment-rs","uid":"rs1","controller":true}]},"spec":{"containers":[{"name":"app"},{"name":"sidecar"}]},"status":{"phase":"Running"}}]}`)
 		case "/api/v1/rules":
+			if emptyInventory.Load() {
+				fmt.Fprint(w, `{"status":"success","data":{"groups":[]}}`)
+				return
+			}
 			recording := `max_over_time(kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff",team="payments"}[5m])`
 			query := `pod:crashloop:max >= 1 and on(namespace,pod) kube_pod_labels{label_kth_pro_devops_team="payments"} == 1`
 			fmt.Fprintf(w, `{"status":"success","data":{"groups":[{"name":"kubernetes","interval":60,"rules":[{"id":"2","type":"recording","name":"pod:crashloop:max","query":%q,"health":"ok","lastEvaluation":%q,"datasourceType":"prometheus"},{"id":"1","type":"alerting","name":"ContainerRestartProblem","query":%q,"health":"ok","lastEvaluation":%q,"datasourceType":"prometheus"}]}]}}`, recording, now, query, now)
@@ -105,6 +110,16 @@ func TestAuditEndToEnd(t *testing.T) {
 	}
 	if !selectorQueried.Load() || len(reports) != 1 || len(reports[0].Workload.Containers) != 2 || reports[0].Coverage.Percent == nil || *reports[0].Coverage.Percent != 100 {
 		t.Fatalf("expected label-filtered deployment and its unlabeled containers: %s", stdout.String())
+	}
+	taskFile := filepath.Join(t.TempDir(), "tasks.md")
+	emptyInventory.Store(true)
+	stdout.Reset()
+	if err := run(context.Background(), append(args, "--handoff", taskFile), &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := os.ReadFile(taskFile)
+	if err != nil || !json.Valid(stdout.Bytes()) || !strings.Contains(string(doc), "FAIL · production/payment") || !strings.Contains(string(doc), "CrashLoopBackOff") || !strings.Contains(string(doc), "payment-123") {
+		t.Fatalf("handoff %v: %s", err, doc)
 	}
 	if err := os.WriteFile(profile, []byte("name: invalid\nlabel_selector: 'team in ('\nrules: [kubernetes.crashloop]\n"), 0600); err != nil {
 		t.Fatal(err)

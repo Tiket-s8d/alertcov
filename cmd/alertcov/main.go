@@ -51,6 +51,10 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	vm := f.String("vm", "", "VictoriaMetrics query base URL")
 	format := f.String("format", "table", "table or json")
 	details := f.Bool("details", false, "show scenario and candidate evidence in table")
+	var handoff string
+	if args[0] == "audit" {
+		f.StringVar(&handoff, "handoff", "", "write Markdown tasks for an agent to this file")
+	}
 	timeout := f.Duration("timeout", 2*time.Minute, "overall audit timeout")
 	if err := f.Parse(args[1:]); err != nil {
 		return err
@@ -119,6 +123,11 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if handoff != "" {
+		if err := writeHandoff(handoff, reports, rules, profile, e.Now); err != nil {
+			return fmt.Errorf("handoff: %w", err)
+		}
 	}
 	if *format == "json" {
 		enc := json.NewEncoder(out)
