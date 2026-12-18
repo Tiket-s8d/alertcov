@@ -2,6 +2,30 @@
 
 Go CLI для аудита покрытия Kubernetes Deployment правилами алертинга vmalert. Первый сценарий — `kubernetes.crashloop`.
 
+## Каталог обязательных алертов для Pod
+
+Целевой набор для Pod долгоживущих сервисов Kubernetes и принадлежащих им контейнеров. Каждый сценарий должен покрываться действующим алертом с проверяемой областью действия и здоровым вычислением. Пороговые интервалы предстоит уточнить под профили сервисов.
+
+| Сценарий | Уровень | Условие отказа | Реализация |
+| --- | --- | --- | --- |
+| `kubernetes.crashloop` | Container | Контейнер вошёл в CrashLoopBackOff | Готово |
+| `kubernetes.oomkilled` | Container | Контейнер недавно завершён из-за нехватки памяти (OOMKilled) | План |
+| `kubernetes.frequent_restarts` | Container | Количество перезапусков превышает порог за заданное время | План |
+| `kubernetes.image_pull_failed` | Container | Ошибка загрузки образа (ErrImagePull / ImagePullBackOff) сохраняется | План |
+| `kubernetes.container_start_failed` | Container | Контейнер не запускается из-за ошибки создания или конфигурации | План |
+| `kubernetes.pod_not_ready` | Pod | Pod длительное время не готов принимать трафик | План |
+| `kubernetes.pod_pending` | Pod | Pod длительное время остаётся в Pending | План |
+| `kubernetes.pod_unschedulable` | Pod | Планировщик не может назначить Pod на Node | План |
+| `kubernetes.init_container_failed` | Init container | Init-контейнер падает или блокирует запуск Pod | План |
+| `kubernetes.pod_terminating` | Pod | Удаление Pod не завершается за допустимое время | План |
+| `kubernetes.pod_failed` | Pod | Pod перешёл в Failed, включая случаи eviction | План |
+
+Источники для определения состояний и построения MetricsQL-условий — [Pod Lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/) и [каталог метрик Pod в kube-state-metrics](https://github.com/kubernetes/kube-state-metrics/blob/main/docs/metrics/workload/pod-metrics.md).
+
+Для OOMKilled потребуется учитывать время последнего завершения, чтобы старый инцидент не создавал бесконечный алерт. Для Pending, NotReady и других длительных состояний потребуется учитывать допустимое время старта и штатные переходы жизненного цикла. Проверки init-контейнеров и завершённых либо удаляемых Pod потребуют расширения текущего Kubernetes Provider.
+
+Для профилей отдельных сервисов можно предусмотреть дополнительные сценарии деградации по CPU, памяти и ephemeral storage. Неприменимый к конкретному сервису сценарий получает SKIPPED. В текущий расчёт Coverage входит только реализованный сценарий `kubernetes.crashloop`.
+
 ## Запуск
 
 Требования — Go 1.24.4 или новее, доступ к Kubernetes API, vmalert и VictoriaMetrics. Работает с обычным kubeconfig и текущим контекстом. У Kubernetes-учётной записи должны быть права `list` на Deployments, ReplicaSets и Pods в проверяемых namespace.
