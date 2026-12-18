@@ -145,6 +145,16 @@ func evalSelector(m *metricsql.MetricExpr, labels map[string]string, complete bo
 }
 
 func (e Engine) scope(ctx context.Context, w domain.Workload, a MatchedAlert) ([]domain.Status, string) {
+	result, reason := e.sourceScope(ctx, w, a)
+	if a.analysisErr == nil {
+		for _, gate := range a.analysis.podLabelGates {
+			reason += "; " + e.applyPodLabelGate(ctx, w, gate, result)
+		}
+	}
+	return result, reason
+}
+
+func (e Engine) sourceScope(ctx context.Context, w domain.Workload, a MatchedAlert) ([]domain.Status, string) {
 	result := make([]domain.Status, len(w.Containers))
 	for i := range result {
 		result[i] = domain.Unknown

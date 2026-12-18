@@ -93,8 +93,9 @@ func (h HTTP) Inventory(ctx context.Context) (domain.Inventory, error) {
 // QueryLabels only uses current metric series to resolve selector labels.
 func (h HTTP) QueryLabels(ctx context.Context, query string, now time.Time) ([]map[string]string, error) {
 	var response struct {
-		Status string
-		Data   struct {
+		Status    string
+		IsPartial bool `json:"isPartial"`
+		Data      struct {
 			ResultType string
 			Result     []struct{ Metric map[string]string }
 		}
@@ -103,7 +104,7 @@ func (h HTTP) QueryLabels(ctx context.Context, query string, now time.Time) ([]m
 	if err := h.get(ctx, "/api/v1/query", params, &response); err != nil {
 		return nil, err
 	}
-	if response.Status != "success" || response.Data.ResultType != "vector" {
+	if response.Status != "success" || response.IsPartial || response.Data.ResultType != "vector" {
 		return nil, fmt.Errorf("VictoriaMetrics query did not return a successful vector")
 	}
 	var labels []map[string]string

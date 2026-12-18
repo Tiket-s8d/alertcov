@@ -14,6 +14,7 @@ type semanticAnalysis struct {
 	preservedLabels map[string]bool // nil means source labels are retained
 	mayExceedOne    bool
 	dependencies    []domain.Alert
+	podLabelGates   []podLabelGate
 }
 
 type recordingIndex map[string][]domain.Alert
@@ -82,10 +83,7 @@ func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordi
 		return semanticAnalysis{}, fmt.Errorf("unsupported alert condition")
 	}
 	if b.Op == "and" {
-		if err := vectorMatchingConflict(b); err != nil {
-			return semanticAnalysis{}, err
-		}
-		return semanticAnalysis{}, fmt.Errorf("unsupported conditional vector matching with and")
+		return analyzePodLabelAnd(b, semantic, recordings, stack, true)
 	}
 	operand := b.Left
 	operator := b.Op
@@ -153,6 +151,9 @@ func traceMetric(expr metricsql.Expr, semantic domain.SemanticSpec, recordings r
 		}
 		return traceMetric(rollup.Expr, semantic, recordings, stack)
 	case *metricsql.BinaryOpExpr:
+		if node.Op == "and" {
+			return analyzePodLabelAnd(node, semantic, recordings, stack, false)
+		}
 		return analyzeCondition(node, semantic, recordings, stack)
 	default:
 		return semanticAnalysis{}, fmt.Errorf("unsupported metric transformation")
