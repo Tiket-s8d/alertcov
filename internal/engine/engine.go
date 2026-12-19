@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"alertcov/internal/domain"
@@ -159,6 +160,9 @@ func evalSelector(m *metricsql.MetricExpr, labels map[string]string, complete bo
 
 func (e Engine) scope(ctx context.Context, w domain.Workload, a MatchedAlert) ([]domain.Status, string) {
 	result, reason := e.sourceScope(ctx, w, a)
+	for _, gate := range a.analysis.labelGates {
+		reason += fmt.Sprintf("; and on(%s) %s", strings.Join(gate.keys, ","), gate.selector.AppendString(nil))
+	}
 	if a.analysisErr == nil {
 		for _, gate := range a.analysis.podLabelGates {
 			reason += "; " + e.applyPodLabelGate(ctx, w, gate, result)
@@ -182,11 +186,35 @@ func (e Engine) sourceScope(ctx context.Context, w domain.Workload, a MatchedAle
 		return result, a.analysisErr.Error()
 	}
 	m := a.analysis.selector
+	gates := a.analysis.labelGates
+	var gateErr error
+	needsSource := make([]bool, len(result))
 	needsMetrics := false
 	for i, c := range w.Containers {
 		labels := e.labels(w, c, a.semantic)
 		result[i] = evalSelector(m, labels, false)
-		needsMetrics = needsMetrics || result[i] == domain.Unknown
+		if result[i] == domain.Fail {
+			continue
+		}
+		if result[i] == domain.Unknown || slices.ContainsFunc(gates, func(g labelGate) bool { return !g.hasKeys(labels) }) {
+			result[i] = domain.Unknown
+			needsSource[i], needsMetrics = true, true
+			continue
+		}
+		status, err := e.checkGates(ctx, w, gates, labels)
+		result[i] = status
+		if err != nil {
+			gateErr = err
+		}
+	}
+	if len(gates) > 0 && e.Metrics == nil {
+		return result, "VictoriaMetrics unavailable for label matching"
+	}
+	if !needsMetrics && len(gates) > 0 {
+		if gateErr != nil {
+			return result, "VictoriaMetrics: " + gateErr.Error()
+		}
+		return result, "label matching; missing matching series are UNKNOWN"
 	}
 	if !needsMetrics || e.Metrics == nil {
 		return result, "static selector analysis"
@@ -209,9 +237,10 @@ func (e Engine) sourceScope(ctx context.Context, w domain.Workload, a MatchedAle
 		return result, "selector analysis; VictoriaMetrics: " + err.Error()
 	}
 	for i, c := range w.Containers {
-		if result[i] != domain.Unknown {
+		if !needsSource[i] {
 			continue
 		}
+		seen, uncertain := false, false
 		for _, row := range rows {
 			if row["namespace"] != w.Namespace || row["pod"] != c.Pod || row["container"] != c.Name {
 				continue
@@ -226,11 +255,26 @@ func (e Engine) sourceScope(ctx context.Context, w domain.Workload, a MatchedAle
 			if e.ClusterLabel != "" && row[e.ClusterLabel] != w.Cluster {
 				continue
 			}
-			if evalSelector(m, row, true) == domain.Pass {
+			if evalSelector(m, row, true) != domain.Pass {
+				continue
+			}
+			seen = true
+			status, err := e.checkGates(ctx, w, gates, row)
+			if err != nil {
+				gateErr = err
+			}
+			uncertain = uncertain || status == domain.Unknown
+			if status == domain.Pass {
 				result[i] = domain.Pass
 				break
 			}
 		}
+		if seen && !uncertain && result[i] != domain.Pass {
+			result[i] = domain.Fail
+		}
+	}
+	if gateErr != nil {
+		return result, "VictoriaMetrics: " + gateErr.Error()
 	}
 	return result, "static selectors and observed VictoriaMetrics labels; missing evidence is UNKNOWN"
 }

@@ -18,32 +18,20 @@ type podLabelGate struct {
 	matchNamespace bool
 }
 
-func analyzePodLabelAnd(b *metricsql.BinaryOpExpr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool, requireCondition bool) (semanticAnalysis, error) {
+func analyzeLabelAnd(b *metricsql.BinaryOpExpr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool, requireCondition bool) (semanticAnalysis, error) {
 	if err := vectorMatchingConflict(b); err != nil {
 		return semanticAnalysis{}, err
 	}
 	keys := b.GroupModifier.Args
-	if b.GroupModifier.Op != "on" || !slices.Contains(keys, "pod") ||
-		(len(keys) != 1 && !(len(keys) == 2 && slices.Contains(keys, "namespace"))) ||
+	if b.GroupModifier.Op != "on" || len(keys) == 0 ||
 		b.JoinModifier.Op != "" || b.FillLeft != nil || b.FillRight != nil {
 		return semanticAnalysis{}, fmt.Errorf("unsupported conditional vector matching with and")
 	}
-	right, ok := b.Right.(*metricsql.BinaryOpExpr)
-	if !ok || right.Op != "==" || right.Bool || right.GroupModifier.Op != "" || right.JoinModifier.Op != "" || right.FillLeft != nil || right.FillRight != nil {
-		return semanticAnalysis{}, fmt.Errorf("unsupported pod-label condition")
-	}
-	num, ok := right.Right.(*metricsql.NumberExpr)
-	selector, metricOK := right.Left.(*metricsql.MetricExpr)
-	if !ok || num.N != 1 || !metricOK || len(selector.LabelFilterss) == 0 || len(recordings["kube_pod_labels"]) > 0 {
-		return semanticAnalysis{}, fmt.Errorf("unsupported pod-label condition")
-	}
-	for _, group := range selector.LabelFilterss {
-		if exactMetricName(group) != "kube_pod_labels" {
-			return semanticAnalysis{}, fmt.Errorf("unsupported right-hand metric for pod-label matching")
-		}
+	gate, err := parseLabelGate(keys, b.Right, recordings)
+	if err != nil {
+		return semanticAnalysis{}, err
 	}
 	var result semanticAnalysis
-	var err error
 	if requireCondition {
 		result, err = analyzeCondition(b.Left, semantic, recordings, stack)
 	} else {
@@ -57,7 +45,13 @@ func analyzePodLabelAnd(b *metricsql.BinaryOpExpr, semantic domain.SemanticSpec,
 			return semanticAnalysis{}, fmt.Errorf("left operand does not retain matching label %s", key)
 		}
 	}
-	result.podLabelGates = append(result.podLabelGates, podLabelGate{selector: selector, matchNamespace: slices.Contains(keys, "namespace")})
+	// Keep the batched query for the common kube-state-metrics filter.
+	if gate.metric == "kube_pod_labels" && gate.requireOne && slices.Contains(keys, "pod") &&
+		(len(keys) == 1 || len(keys) == 2 && slices.Contains(keys, "namespace")) {
+		result.podLabelGates = append(result.podLabelGates, podLabelGate{selector: gate.selector, matchNamespace: slices.Contains(keys, "namespace")})
+	} else {
+		result.labelGates = append(result.labelGates, gate)
+	}
 	return result, nil
 }
 

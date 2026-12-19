@@ -17,6 +17,7 @@ type semanticAnalysis struct {
 	mayExceedOne    bool
 	dependencies    []domain.Alert
 	podLabelGates   []podLabelGate
+	labelGates      []labelGate
 }
 
 type recordingIndex map[string][]domain.Alert
@@ -111,10 +112,10 @@ func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordi
 		return semanticAnalysis{}, fmt.Errorf("unsupported alert condition")
 	}
 	if b.Op == "and" {
-		if semantic.Mode == "recent_oom" && b.GroupModifier.Op == "on" && slices.Contains(b.GroupModifier.Args, "container") {
+		if semantic.Mode == "recent_oom" && b.GroupModifier.Op == "on" && slices.Contains(b.GroupModifier.Args, "container") && containsSource(b.Right, domain.SemanticSpec{Metric: terminationTimestamp}, nil, map[string]bool{}) {
 			return analyzeRecentOOM(b, semantic, recordings, stack)
 		}
-		return analyzePodLabelAnd(b, semantic, recordings, stack, true)
+		return analyzeLabelAnd(b, semantic, recordings, stack, true)
 	}
 	operand, condition, err := comparison(b)
 	if err != nil {
@@ -234,7 +235,7 @@ func traceMetric(expr metricsql.Expr, semantic domain.SemanticSpec, recordings r
 		return traceMetric(rollup.Expr, semantic, recordings, stack)
 	case *metricsql.BinaryOpExpr:
 		if node.Op == "and" {
-			return analyzePodLabelAnd(node, semantic, recordings, stack, false)
+			return analyzeLabelAnd(node, semantic, recordings, stack, false)
 		}
 		return analyzeCondition(node, semantic, recordings, stack)
 	default:
