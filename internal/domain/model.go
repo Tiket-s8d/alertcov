@@ -52,6 +52,7 @@ type Condition struct {
 }
 
 type SemanticSpec struct {
+	Behavior      *BehaviorSpec         `yaml:"-" json:"behavior,omitempty"`
 	MinWindow     string                `yaml:"-" json:"min_window,omitempty"`
 	HealthyLabels map[string]string     `yaml:"-" json:"healthy_labels,omitempty"`
 	Requires      *TimestampRequirement `yaml:"-" json:"requires,omitempty"`
@@ -61,6 +62,14 @@ type SemanticSpec struct {
 	Metric        string                `yaml:"metric"`
 	Labels        map[string]string     `yaml:"labels"`
 	Condition     Condition             `yaml:"condition"`
+}
+
+type BehaviorSpec struct {
+	Within   string  `yaml:"within" json:"within,omitempty"`
+	Kind     string  `yaml:"kind" json:"kind"`
+	Healthy  float64 `yaml:"healthy" json:"healthy"`
+	Failure  float64 `yaml:"failure" json:"failure"`
+	Recovery string  `yaml:"recovery" json:"recovery"`
 }
 
 type TimestampRequirement struct {
@@ -176,16 +185,17 @@ func (c Container) String() string {
 }
 
 type Alert struct {
-	ID             string
-	Group          string
-	Name           string
-	Query          string
-	Labels         map[string]string
-	DatasourceType string
-	Health         string
-	LastError      string
-	LastEvaluation time.Time
-	Interval       time.Duration
+	For, KeepFiringFor time.Duration
+	ID                 string
+	Group              string
+	Name               string
+	Query              string
+	Labels             map[string]string
+	DatasourceType     string
+	Health             string
+	LastError          string
+	LastEvaluation     time.Time
+	Interval           time.Duration
 }
 
 type Inventory struct {
@@ -213,6 +223,7 @@ type Candidate struct {
 
 type TargetFinding struct {
 	Container
+	Behavior   Status             `json:"behavior,omitempty"`
 	Scope      Status             `json:"scope"`
 	Node       string             `json:"node,omitempty"`
 	Conditions []ConditionFinding `json:"conditions,omitempty"`
@@ -263,6 +274,7 @@ func Calculate(scenarios []Scenario) Coverage {
 }
 
 type Report struct {
+	Mode      string     `json:"mode,omitempty"`
 	Workload  Workload   `json:"workload"`
 	Profile   string     `json:"profile"`
 	Scenarios []Scenario `json:"scenarios"`

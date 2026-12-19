@@ -1,0 +1,13 @@
+pod: worker-1
+container: app
+init_container: init
+labels:
+  instance: "10.0.0.2:10250"
+gates:
+  node_labels:
+    instance: "10.0.0.2:10250"
+    owner: team
+  kube_pod_labels:
+    namespace: test
+    pod: worker-1
+    label_owner: team

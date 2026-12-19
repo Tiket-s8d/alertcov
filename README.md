@@ -2,6 +2,92 @@
 
 Go CLI для аудита правил vmalert, покрывающих Kubernetes Deployment. Базовый профиль проверяет CrashLoopBackOff. Расширенный профиль проверяет 11 сценариев.
 
+## Проверка поведения через vmalert-tool
+
+| Режим `audit` | Что показывает |
+| --- | --- |
+| `--mode static` | Быстрая проверка выражения, области действия и здоровья. Включена по умолчанию. |
+| `--mode behavioral` | Аудит загруженных алертов с испытанием на синтетических данных. В рабочей инфраструктуре выполняются только запросы чтения. |
+| `--mode full` | Две отдельные оценки для каждого Deployment. В JSON возвращаются две записи с разными `mode`. |
+
+Статический анализатор может не распознать преобразование единиц, например `rate(container_oom_events_total[5m]) * 60 > 0`. Поведенческая проверка самостоятельно находит кандидатов по входным метрикам и зависимостям. Исходное выражение исполняет [vmalert-tool unittest](https://docs.victoriametrics.com/victoriametrics/vmalert-tool/) в локальной VictoriaMetrics. Чтобы проверить новый вариант записи выражения, менять Go-код не нужно, если известны его входные данные.
+
+### Установка на macOS
+
+Для режимов `behavioral` и `full` установите `vmalert-tool` из [vmutils v1.158.0](https://github.com/VictoriaMetrics/VictoriaMetrics/releases/tag/v1.158.0). Если исполняемый файл с таким именем есть в `PATH`, параметр `--vmalert-tool` можно опустить. Команды ниже используют временный каталог и сверяют SHA-256 архива для Apple Silicon или Intel.
+
+```sh
+git pull
+go build -o alertcov ./cmd/alertcov
+
+VM_DIR="$(mktemp -d)"
+case "$(uname -m)" in
+  arm64) ARCH=arm64; SHA=e699be2f47038eb84fae86b44e00a74132e7cddbc85656c87cf5d4ac70865438 ;;
+  x86_64) ARCH=amd64; SHA=b2c5a5638d76b5be0c47463366655f40cfdada4a5af4642c58982675e0ae8227 ;;
+esac
+curl -fL "https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/v1.158.0/vmutils-darwin-${ARCH}-v1.158.0.tar.gz" -o "$VM_DIR/vmutils.tar.gz" &&
+  echo "$SHA  $VM_DIR/vmutils.tar.gz" | shasum -a 256 -c - &&
+  tar -xzf "$VM_DIR/vmutils.tar.gz" -C "$VM_DIR"
+VM_TOOL="$(find "$VM_DIR" -type f -name 'vmalert-tool*' | head -n 1)"
+"$VM_TOOL" unittest --help
+```
+
+### Проверить все 11 сценариев без кластера
+
+```sh
+./alertcov audit --mode behavioral \
+  --profile profiles/kubernetes-full.yaml \
+  --rule-file examples/alerts.yaml \
+  --vmalert-tool "$VM_TOOL" --details --stats
+```
+
+Для [демонстрационных алертов](examples/alerts.yaml) ожидается `11 PASS`. Строка `behavioral-offline` относится к синтетической цели `test/worker-1` с контейнерами `app` и `init`. `alert_health` пропускается. Подключений к Kubernetes, рабочим vmalert и VictoriaMetrics нет. Файл `--rule-file` поддерживает формат `groups` с `name`, `interval` и `rules`. Для правил доступны `alert` или `record`, `expr`, `labels` и для алертов `for`, `keep_firing_for` и `annotations`. Аннотации не проверяются. Иные настройки групп отклоняются.
+
+Для своего файла можно передать `--namespace production` и `--fixture examples/target.yaml`. В [описании тестовой цели](examples/target.yaml) указываются Pod, контейнеры, дополнительные метки исходной серии и метки правых частей соединений. Если данные ограничивающего фильтра неизвестны, результат может быть UNKNOWN.
+
+### Проверить загруженные алерты
+
+```sh
+./alertcov audit --mode full \
+  --profile profiles/kubernetes-full.yaml --namespace production \
+  --vmalert http://localhost:8880 --vm http://localhost:8428 \
+  --vmalert-tool "$VM_TOOL" --timeout 15m --details --stats
+```
+
+Применяются те же параметры kubeconfig, фильтра Deployment, кластера и авторизации, что и для статического аудита. В этом режиме для PASS также необходимы свежие успешные вычисления алерта и зависимых recording rules. Каждый тест запускается отдельным процессом для конкретной цели и причины. На больших выборках ограничьте namespace или `label_selector` и подберите `--timeout` и `--workers`. По умолчанию общий лимит составляет 2 минуты, на отдельный процесс отводится до 45 секунд.
+
+### Что проверяет сценарий
+
+Все 11 правил содержат `behavior` в ветках `detect.any_of`. Например, проверку очереди можно полностью описать данными.
+
+```yaml
+id: queue-depth
+name: Queue depth
+severity: warning
+detect:
+  any_of:
+    - metric: app_queue_depth
+      behavior: {kind: gauge, healthy: 100, failure: 101, within: 5m, recovery: 20m}
+scope: {resource: pod}
+checks: [alert_exists, alert_scope, alert_health]
+```
+
+При отсутствии `condition` и `functions` ветка предназначена для поведенческой проверки. Статический аудит вернёт UNKNOWN для кандидата без статического критерия. Для старых веток без `behavior` неопределённым будет поведенческий результат. В [примере очереди](examples/queue-depth.yaml) заданы оба критерия.
+
+```sh
+./alertcov audit --mode behavioral --rules examples --profile examples/profile.yaml \
+  --rule-file examples/queue-alerts.yaml --vmalert-tool "$VM_TOOL" --details
+```
+
+- `binary` и `gauge` задают значения до и во время отказа. Для `healthy_labels` создаётся дополнительная серия нормального состояния. Для `requires` формируется временная метка старого и свежего события.
+- `counter` задаёт исходное значение и величину прироста. Для целого порога выше единицы дополнительно проверяется прирост на одно событие меньше порога.
+- `age` задаёт возраст события в секундах. При восстановлении серия помечается как устаревшая.
+- `within` задаёт срок срабатывания с учётом `for`. Без `within` проверяется первое вычисление, на котором истёк `for`. `recovery` задаёт время до проверки восстановления с дополнительной выдержкой `keep_firing_for`.
+
+В `--details` и `targets[].conditions` видны нормальное состояние (`healthy`), отказ (`failure`), восстановление (`recovery`), отказ соседнего Pod (`neighbor`) и при необходимости `below_threshold`. Проверяется состояние `ALERTS` с метками `namespace` и `pod` целевой серии. Группировка по namespace без имени Pod не подтверждает такое покрытие. Для контейнерных правил событие моделируется по очереди для каждого контейнера. Алерт может агрегировать до Pod.
+
+Тесты выполняются в изолированном временном каталоге. Каждая зависимая recording rule получает отдельную группу в порядке вычисления. Поддерживаются однозначные цепочки и фильтры `and on(...)` с прямой метрикой или сравнением `== 1`. Дополнительные входы без данных, циклы, ошибки инструмента и неоднозначности дают UNKNOWN. Временные смещения групп, реальное расписание сбора, доставка уведомлений и все возможные сочетания метрик не проверяются. PASS подтверждает только пройденные сценарии. Сравнивайте обе оценки, если важны точные пороги и окна из `condition` и `window`.
+
 ## Каталог алертов для Pod
 
 Выберите профиль [kubernetes-full.yaml](profiles/kubernetes-full.yaml) для аудита всего каталога. По умолчанию используется [kubernetes-deployment.yaml](profiles/kubernetes-deployment.yaml) с одним сценарием. У каждого профиля собственный `label_selector`.
@@ -33,7 +119,7 @@ Go CLI для аудита правил vmalert, покрывающих Kubernet
 
 ## Запуск
 
-Для сборки нужен Go 1.24.4 или новее. Команды `validate` и `simulate` работают локально. Для `audit` нужен доступ к Kubernetes API, vmalert и VictoriaMetrics. Используются обычный kubeconfig и текущий контекст. У Kubernetes-учётной записи должны быть права `list` на Deployments, ReplicaSets и Pods в проверяемых namespace.
+Для сборки нужен Go 1.24.4 или новее. Команды `validate` и `simulate` работают локально. Для `audit` без `--rule-file` нужен доступ к Kubernetes API, vmalert и VictoriaMetrics. Используются обычный kubeconfig и текущий контекст. У Kubernetes-учётной записи должны быть права `list` на Deployments, ReplicaSets и Pods в проверяемых namespace.
 
 Для сверки меток нод нужно кластерное право `list` на `nodes`. Если хотя бы один выбранный Pod назначен на ноду, аудитор один раз читает `GET /api/v1/nodes`. При отказе Kubernetes CLI пишет предупреждение в stderr и продолжает проверку по доступным данным Pod и VictoriaMetrics.
 
@@ -152,7 +238,7 @@ detect:
 
 Старые файлы с `semantic`, `semantic_alternatives` и `checks: [{type: alert_exists}, ...]` по-прежнему читаются. В одном файле используйте один формат описания условий.
 
-### Проверка без кластера
+### Быстрая проверка выражения встроенной командой `simulate`
 
 ```sh
 ./alertcov validate --rules examples --profile examples/profile.yaml
@@ -205,7 +291,7 @@ label_mappings:
 
 Для метки ноды укажите `source: node`. Поле `key` содержит имя метки Kubernetes, например `example.org/team-name`. Каждая пара `metric` и `label` может встречаться в профиле один раз. В собственный профиль добавьте необходимые сопоставления явно. Они используются для сверки с данными Kubernetes и сохраняют реальные ключи соединения PromQL.
 
-## Семантика проверок
+## Семантика статических проверок
 
 1. **Exists** — выражение загруженного правила vmalert соответствует одному из условий сценария.
 2. **Scope** — анализатор проверяет применимость к каждой требуемой цели с учётом фильтров, регулярных выражений и OR-групп.
@@ -295,14 +381,14 @@ Coverage = PASS / (PASS + FAIL + UNKNOWN) × 100. При нулевом знам
 ## Границы реализации
 
 - Поддерживается один источник vmalert с одним соответствующим VM datasource.
-- Аудит использует снимок Kubernetes. Удалённые ранее Pod и ephemeral containers вне области. Для двоичных сценариев проверяется условие, длительность `for` пока не оценивается.
+- Аудит использует снимок Kubernetes. Удалённые ранее Pod и ephemeral containers вне области. Длительность `for` учитывается при поведенческом тестировании.
 - Для `and` анализатор обнаруживает доказуемую несовместимость labels двух агрегированных векторов. Например, `sum by(namespace)(...{namespace=~"ns1|ns2"}) > 0 and count(...) > 0` даёт FAIL при стандартном сопоставлении. При `on()` или `ignoring(namespace)` такая несовместимость не доказана. Совпадение через `kube_pod_labels` с ключом pod поддерживается отдельно.
-- Остальные join, неоднозначные или неподдерживаемые recording rules, сложные агрегации, bool-сравнения, offset и сложные rollup дают UNKNOWN для обнаруженных кандидатов.
+- В статическом режиме остальные join, неоднозначные или неподдерживаемые recording rules, сложные агрегации, bool-сравнения, offset и сложные rollup дают UNKNOWN для обнаруженных кандидатов.
 - При ошибке Kubernetes или неполном ответе vmalert CLI возвращает код 1. Ошибка дополнительного запроса VM даёт UNKNOWN для затронутых целей.
-- `--namespace` ограничивает выборку Kubernetes. Перед запросами в VictoriaMetrics аудитор исключает из отчёта алерты, чьи селекторы явно исключают все цели Deployment. Учитываются `=`, `!=`, `=~` и `!~` для namespace, pod, container и других известных labels. Для фильтрации по кластеру задайте `--cluster` и `--cluster-label`. Общие правила, частичные совпадения и кандидаты с неизвестными labels остаются для проверки Scope. Если все кандидаты исключены, сценарий получает FAIL с причиной `all matching alerts exclude this workload`.
+- `--namespace` ограничивает выборку Kubernetes. Перед запросами в VictoriaMetrics статический анализатор исключает из отчёта алерты, чьи селекторы явно исключают все цели Deployment. Учитываются `=`, `!=`, `=~` и `!~` для namespace, pod, container и других известных labels. Для фильтрации по кластеру задайте `--cluster` и `--cluster-label`. Общие правила, частичные совпадения и кандидаты с неизвестными labels остаются для проверки Scope. Если все кандидаты исключены, сценарий получает FAIL с причиной `all matching alerts exclude this workload`.
 - `--workers` задаёт число параллельных проверок Deployment (по умолчанию 4, допустимо 1–64). CLI группирует Pod одного Deployment и отправляет каждый запрос VictoriaMetrics заново с `nocache=1`. `--stats` выводит длительность, число запросов VM и ошибки в stderr.
 - Успешный аудит возвращает код 0 независимо от процента покрытия. Отчёт содержит статусы для дальнейшей обработки.
-- Проверяется конфигурация и последнее вычисление. Фактическое срабатывание при отказе остаётся вне первой версии.
+- Поведенческая проверка использует искусственные отказы только внутри локальной VictoriaMetrics. В рабочей инфраструктуре отказы не создаются.
 
 ## Структура
 
@@ -310,5 +396,6 @@ Coverage = PASS / (PASS + FAIL + UNKNOWN) × 100. При нулевом знам
 - `internal/catalog` — загрузка и проверка YAML.
 - `internal/provider` — Kubernetes, vmalert и VictoriaMetrics.
 - `internal/engine` — сопоставление, анализ AST, статус здоровья, агрегация.
+- `internal/behavior` — зависимости, синтетические данные и запуск `vmalert-tool unittest`.
 - `internal/simulate` — локальная проверка выражений на синтетических данных.
 - `cmd/alertcov` — CLI и отчёты.

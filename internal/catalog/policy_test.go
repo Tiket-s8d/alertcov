@@ -20,6 +20,9 @@ checks: [alert_exists, {type: alert_scope}, alert_health]
 	}{
 		{"legacy", "semantic: {metric: x, condition: {operator: '>', value: 0}}", true},
 		{"empty", "detect: {any_of: []}", false},
+		{"behavior only", "detect: {any_of: [{metric: x, behavior: {kind: gauge, healthy: 42, failure: 43, within: 5m, recovery: 15m}}]}", true},
+		{"invalid behavior", "detect: {any_of: [{metric: x, behavior: {kind: counter, healthy: 2, failure: 0, recovery: 15m}}]}", false},
+		{"bad deadline", "detect: {any_of: [{metric: x, behavior: {kind: binary, failure: 1, within: bad, recovery: 15m}}]}", false},
 		{"mixed", "semantic: {metric: x}\ndetect: {any_of: [{metric: x}]}", false},
 		{"bad key", "detect: {any_of: [{metric: x, conditions: {operator: '>', value: 0}}]}", false},
 		{"missing value", "detect: {any_of: [{metric: x, condition: {operator: '>'}}]}", false},

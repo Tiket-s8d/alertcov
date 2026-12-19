@@ -73,6 +73,21 @@ func TestQueryLabelsRejectsPartialOrInvalidSamples(t *testing.T) {
 	}
 }
 
+func TestInventoryDurations(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"status":"success","data":{"groups":[{"name":"g","interval":30,"rules":[{"name":"a","type":"alerting","query":"up","duration":90.5,"keep_firing_for":120}]}]}}`)
+	}))
+	defer server.Close()
+	inv, err := (HTTP{Base: server.URL}).Inventory(t.Context())
+	if err != nil || len(inv.Alerts) != 1 {
+		t.Fatalf("%+v %v", inv, err)
+	}
+	a := inv.Alerts[0]
+	if a.For != 90500*time.Millisecond || a.KeepFiringFor != 2*time.Minute || a.Interval != 30*time.Second {
+		t.Fatalf("unexpected durations: %+v", a)
+	}
+}
+
 func TestQueryLabelsAlwaysReadsFreshData(t *testing.T) {
 	var calls atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

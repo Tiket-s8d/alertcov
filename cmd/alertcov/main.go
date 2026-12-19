@@ -15,6 +15,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"alertcov/internal/behavior"
 	"alertcov/internal/catalog"
 	"alertcov/internal/domain"
 	"alertcov/internal/engine"
@@ -90,8 +91,12 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	vm := f.String("vm", "", "VictoriaMetrics query base URL")
 	format := f.String("format", "table", "table or json")
 	details := f.Bool("details", false, "show scenario and candidate evidence in table")
-	var handoff string
+	var handoff, mode, toolPath, ruleFile, fixturePath string
 	if args[0] == "audit" {
+		f.StringVar(&mode, "mode", "static", "static, behavioral, or full (separate reports)")
+		f.StringVar(&toolPath, "vmalert-tool", "vmalert-tool", "path to the vmalert-tool binary from vmutils")
+		f.StringVar(&ruleFile, "rule-file", "", "local vmalert rules instead of live infrastructure (behavioral only)")
+		f.StringVar(&fixturePath, "fixture", "", "synthetic target and join labels for --rule-file")
 		f.StringVar(&handoff, "handoff", "", "write Markdown tasks for an agent to this file")
 	}
 	timeout := f.Duration("timeout", 2*time.Minute, "overall audit timeout")
@@ -111,7 +116,16 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 		fmt.Fprintf(out, "Valid profile %s (%d rules)\n", profile.Name, len(rules))
 		return nil
 	}
-	if *vmAlert == "" || *vm == "" {
+	if mode != "static" && mode != "behavioral" && mode != "full" {
+		return fmt.Errorf("invalid --mode %q", mode)
+	}
+	if ruleFile != "" && (mode != "behavioral" || *vmAlert != "" || *vm != "" || *kubeconfig != "") {
+		return fmt.Errorf("--rule-file requires --mode behavioral without live endpoints or kubeconfig")
+	}
+	if ruleFile == "" && fixturePath != "" {
+		return fmt.Errorf("--fixture requires --rule-file")
+	}
+	if ruleFile == "" && (*vmAlert == "" || *vm == "") {
 		return fmt.Errorf("audit requires --vmalert and --vm")
 	}
 	if *format != "table" && *format != "json" {
@@ -143,17 +157,40 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
-	snapshot, err := provider.LoadKubernetes(ctx, *kubeconfig, *namespace, *cluster, profile.LabelSelector)
-	if err != nil {
-		return err
+	var tool *behavior.Tool
+	if mode != "static" {
+		tool, err = behavior.NewTool(toolPath)
+		if err != nil {
+			return err
+		}
 	}
-	workloads := snapshot.Workloads
-	if snapshot.NodeError != nil {
-		fmt.Fprintf(stderr, "warning: Kubernetes Node labels unavailable (list nodes): %v\n", snapshot.NodeError)
-	}
-	inventory, err := (provider.HTTP{Base: *vmAlert, Token: os.Getenv("ALERTCOV_VMALERT_TOKEN")}).Inventory(ctx)
-	if err != nil {
-		return fmt.Errorf("load vmalert inventory: %w", err)
+	var workloads []domain.Workload
+	var inventory domain.Inventory
+	var fixture *engine.Fixture
+	if ruleFile != "" {
+		inventory, err = provider.LoadRuleFile(ruleFile)
+		if err != nil {
+			return err
+		}
+		var w domain.Workload
+		w, fixture, err = offlineTarget(*namespace, *cluster, fixturePath)
+		if err != nil {
+			return err
+		}
+		workloads = []domain.Workload{w}
+	} else {
+		snapshot, err := provider.LoadKubernetes(ctx, *kubeconfig, *namespace, *cluster, profile.LabelSelector)
+		if err != nil {
+			return err
+		}
+		workloads = snapshot.Workloads
+		if snapshot.NodeError != nil {
+			fmt.Fprintf(stderr, "warning: Kubernetes Node labels unavailable (list nodes): %v\n", snapshot.NodeError)
+		}
+		inventory, err = (provider.HTTP{Base: *vmAlert, Token: os.Getenv("ALERTCOV_VMALERT_TOKEN")}).Inventory(ctx)
+		if err != nil {
+			return fmt.Errorf("load vmalert inventory: %w", err)
+		}
 	}
 	metrics := provider.HTTP{Base: *vm, Token: os.Getenv("ALERTCOV_VM_TOKEN")}
 	if *stats {
@@ -164,13 +201,24 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	}
 	e := engine.Engine{Metrics: metrics, ClusterLabel: *clusterLabel, Now: time.Now(), LabelMappings: profile.LabelMappings}
 	matches := make(map[string][]engine.MatchedAlert, len(rules))
+	plans := make(map[string]engine.BehaviorPlan, len(rules))
 	for _, r := range rules {
+		if mode != "static" {
+			plans[r.ID] = engine.PrepareBehavior(r, inventory)
+		}
+		if mode == "behavioral" {
+			continue
+		}
 		matches[r.ID] = engine.MatchAlerts(r, inventory.Alerts, inventory.Recordings...)
 		if *details && len(matches[r.ID]) == 0 {
 			explainMissingMatch(stderr, r, inventory)
 		}
 	}
-	reports := make([]domain.Report, len(workloads))
+	modes := []string{mode}
+	if mode == "full" {
+		modes = []string{"static", "behavioral"}
+	}
+	reports := make([]domain.Report, len(workloads)*len(modes))
 	var wg sync.WaitGroup
 	concurrency := min(*workers, len(workloads))
 	for worker := range concurrency {
@@ -179,15 +227,27 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 			defer wg.Done()
 			for i := worker; i < len(workloads); i += concurrency {
 				w := workloads[i]
-				report := domain.Report{Workload: w, Profile: profile.Name}
-				for _, r := range rules {
-					if ctx.Err() != nil {
-						return
+				for j, current := range modes {
+					report := domain.Report{Workload: w, Profile: profile.Name}
+					if mode != "static" {
+						report.Mode = current
 					}
-					report.Scenarios = append(report.Scenarios, e.Evaluate(ctx, w, r, matches[r.ID]))
+					if fixture != nil {
+						report.Mode = "behavioral-offline"
+					}
+					for _, r := range rules {
+						if ctx.Err() != nil {
+							return
+						}
+						if current == "behavioral" {
+							report.Scenarios = append(report.Scenarios, e.EvaluateBehavior(ctx, w, plans[r.ID], tool, fixture))
+						} else {
+							report.Scenarios = append(report.Scenarios, e.Evaluate(ctx, w, r, matches[r.ID]))
+						}
+					}
+					report.Coverage = domain.Calculate(report.Scenarios)
+					reports[i*len(modes)+j] = report
 				}
-				report.Coverage = domain.Calculate(report.Scenarios)
-				reports[i] = report
 			}
 		}()
 	}
@@ -210,12 +270,18 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 
 func printTable(out io.Writer, reports []domain.Report, details bool) error {
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	if len(reports) > 0 && reports[0].Mode != "" {
+		fmt.Fprint(w, "MODE\t")
+	}
 	fmt.Fprintln(w, "WORKLOAD\tPROFILE\tPASS\tFAIL\tUNKNOWN\tSKIPPED\tCOVERAGE")
 	for _, r := range reports {
 		c := r.Coverage
 		percentage := "N/A"
 		if c.Percent != nil {
 			percentage = fmt.Sprintf("%.1f%%", *c.Percent)
+		}
+		if r.Mode != "" {
+			fmt.Fprintf(w, "%s\t", r.Mode)
 		}
 		fmt.Fprintf(w, "%s/%s\t%s\t%d\t%d\t%d\t%d\t%s\n", r.Workload.Namespace, r.Workload.Name, r.Profile, c.Pass, c.Fail, c.Unknown, c.Skipped, percentage)
 	}
@@ -224,6 +290,9 @@ func printTable(out io.Writer, reports []domain.Report, details bool) error {
 	}
 	if details {
 		for _, r := range reports {
+			if r.Mode != "" {
+				fmt.Fprintf(out, "\n[%s]", r.Mode)
+			}
 			fmt.Fprintf(out, "\n%s/%s\n", r.Workload.Namespace, r.Workload.Name)
 			for _, s := range r.Scenarios {
 				fmt.Fprintf(out, "  %s %s: %s\n", s.Status, s.RuleID, s.Reason)
@@ -247,7 +316,11 @@ func printTable(out io.Writer, reports []domain.Report, details bool) error {
 						if target.Scope == domain.Pass && len(target.Conditions) == 0 {
 							continue
 						}
-						fmt.Fprintf(out, "      %s %s", target.Scope, target.Container.String())
+						if target.Behavior != "" {
+							fmt.Fprintf(out, "      %s (scope=%s behavior=%s)", target.Container.String(), target.Scope, target.Behavior)
+						} else {
+							fmt.Fprintf(out, "      %s %s", target.Scope, target.Container.String())
+						}
 						if target.Node != "" {
 							fmt.Fprintf(out, " node=%s", target.Node)
 						}

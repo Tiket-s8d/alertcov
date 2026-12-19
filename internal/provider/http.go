@@ -79,6 +79,8 @@ func (h HTTP) Inventory(ctx context.Context) (domain.Inventory, error) {
 				Rules    []struct {
 					ID, Name, Query, Type, DatasourceType, Health, LastError string
 					LastEvaluation                                           time.Time
+					Duration                                                 float64 `json:"duration"`
+					KeepFiringFor                                            float64 `json:"keep_firing_for"`
 					Labels                                                   map[string]string
 				}
 			}
@@ -102,6 +104,9 @@ func (h HTTP) Inventory(ctx context.Context) (domain.Inventory, error) {
 			return domain.Inventory{}, fmt.Errorf("incomplete vmalert group %q: expected name and rules", group.Name)
 		}
 		for _, rule := range group.Rules {
+			if rule.Duration < 0 || rule.KeepFiringFor < 0 || rule.Duration >= float64(math.MaxInt64)/float64(time.Second) || rule.KeepFiringFor >= float64(math.MaxInt64)/float64(time.Second) {
+				return domain.Inventory{}, fmt.Errorf("invalid duration in vmalert rule %q", rule.Name)
+			}
 			if strings.TrimSpace(rule.Name) == "" || strings.TrimSpace(rule.Query) == "" {
 				return domain.Inventory{}, fmt.Errorf("incomplete vmalert rule in group %q: expected name and query", group.Name)
 			}
@@ -110,6 +115,7 @@ func (h HTTP) Inventory(ctx context.Context) (domain.Inventory, error) {
 				Labels: rule.Labels, DatasourceType: rule.DatasourceType,
 				Health: rule.Health, LastError: rule.LastError, LastEvaluation: rule.LastEvaluation,
 				Interval: time.Duration(group.Interval * float64(time.Second)),
+				For:      time.Duration(rule.Duration * float64(time.Second)), KeepFiringFor: time.Duration(rule.KeepFiringFor * float64(time.Second)),
 			}
 			switch rule.Type {
 			case "alerting":

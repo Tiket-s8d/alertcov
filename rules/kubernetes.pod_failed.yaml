@@ -4,6 +4,7 @@ severity: critical
 detect:
   any_of:
     - metric: kube_pod_status_phase
+      behavior: {kind: binary, healthy: 0, failure: 1, recovery: 20m}
       labels:
         phase: Failed
       healthy_labels: {phase: Running}

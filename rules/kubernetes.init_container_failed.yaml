@@ -4,6 +4,7 @@ severity: critical
 detect:
   any_of:
     - metric: kube_pod_init_container_status_waiting_reason
+      behavior: {kind: binary, healthy: 0, failure: 1, recovery: 20m}
       reasons: [CrashLoopBackOff, ImagePullBackOff, CreateContainerConfigError]
       condition:
         operator: ">"

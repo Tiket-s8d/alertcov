@@ -107,6 +107,9 @@ func containsSource(expr metricsql.Expr, semantic domain.SemanticSpec, recording
 }
 
 func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
+	if semantic.Mode == "behavior" {
+		return semanticAnalysis{}, fmt.Errorf("no static condition configured, use --mode behavioral")
+	}
 	semantic = legacyDefaults(semantic)
 	b, ok := expr.(*metricsql.BinaryOpExpr)
 	if !ok || b.Bool {

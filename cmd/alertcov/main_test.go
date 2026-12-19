@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -119,6 +120,22 @@ func TestAuditEndToEnd(t *testing.T) {
 	}
 	if selectorQueried.Load() {
 		t.Fatal("default profile should not select labels")
+	}
+	if tool := os.Getenv("VMALERT_TOOL"); tool != "" {
+		t.Run("full mode with real evaluator and read-only fake cluster", func(t *testing.T) {
+			var out, logs bytes.Buffer
+			flags := append(slices.Clone(args), "--mode", "full", "--vmalert-tool", tool)
+			if err := run(t.Context(), flags, &out, &logs); err != nil {
+				t.Fatal(err)
+			}
+			var got []domain.Report
+			if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 2 || got[0].Mode != "static" || got[1].Mode != "behavioral" || got[0].Coverage.Pass != 1 || got[1].Coverage.Pass != 1 {
+				t.Fatalf("full: %s %s", out.String(), logs.String())
+			}
+		})
 	}
 	multiple.Store(true)
 	fullArgs := append([]string{}, args[:len(args)-1]...)

@@ -143,6 +143,9 @@ func validateSemantic(s domain.SemanticSpec) error {
 		return fmt.Errorf("unexpected window for mode %q", s.Mode)
 	}
 	c := s.Condition
+	if s.Mode == "behavior" && s.Behavior != nil {
+		return nil
+	}
 	if math.IsNaN(c.Value) || math.IsInf(c.Value, 0) {
 		return fmt.Errorf("invalid threshold")
 	}

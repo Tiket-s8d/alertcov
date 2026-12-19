@@ -1,0 +1,40 @@
+# Offline example rules. Labels are inherited from the source series.
+groups:
+  - name: workload-recordings
+    interval: 1m
+    rules:
+      - record: pod:container_restarts:increase15m
+        expr: increase(kube_pod_container_status_restarts_total[15m])
+  - name: workload-alerts
+    interval: 1m
+    rules:
+      - alert: ContainerStartFailed
+        expr: kube_pod_container_status_waiting_reason{reason=~"CreateContainerConfigError|CreateContainerError"} > 0
+        for: 5m
+      - alert: CrashLoop
+        expr: kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"} > 0
+        for: 5m
+        keep_firing_for: 2m
+      - alert: FrequentRestarts
+        expr: pod:container_restarts:increase15m >= 3
+      - alert: ImagePullFailed
+        expr: kube_pod_container_status_waiting_reason{reason=~"ErrImagePull|ImagePullBackOff"} > 0
+        for: 5m
+      - alert: InitContainerFailed
+        expr: kube_pod_init_container_status_waiting_reason{reason=~"CrashLoopBackOff|ImagePullBackOff|CreateContainerConfigError"} > 0
+      - alert: RecentOOM
+        expr: rate(container_oom_events_total[5m]) * 60 > 0
+        # To test filtering with --fixture examples/target.yaml, append
+        # and on(instance) node_labels{owner="team"} to the expression.
+      - alert: PodFailed
+        expr: kube_pod_status_phase{phase="Failed"} > 0
+      - alert: PodNotReady
+        expr: kube_pod_status_ready{condition="false"} > 0
+        for: 5m
+      - alert: PodPending
+        expr: kube_pod_status_phase{phase="Pending"} > 0
+        for: 10m
+      - alert: PodTerminating
+        expr: time() - kube_pod_deletion_timestamp > 900
+      - alert: PodUnschedulable
+        expr: kube_pod_status_unschedulable > 0

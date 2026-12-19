@@ -1,0 +1,7 @@
+groups:
+  - name: queues
+    interval: 30s
+    rules:
+      - alert: Backlog
+        expr: avg_over_time(app_queue_depth[2m]) > 100
+        for: 2m

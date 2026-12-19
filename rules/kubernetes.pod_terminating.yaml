@@ -4,6 +4,7 @@ severity: critical
 detect:
   any_of:
     - metric: kube_pod_deletion_timestamp
+      behavior: {kind: age, healthy: 899, failure: 901, recovery: 20m}
       functions: {any_of: [age]}
       condition:
         operator: ">"

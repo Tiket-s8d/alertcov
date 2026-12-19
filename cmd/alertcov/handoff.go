@@ -22,6 +22,7 @@ type remedy int
 const (
 	covered remedy = iota
 	investigate
+	repairBehavior
 	restoreHealth
 	adjustScope
 	repairBoth
@@ -30,6 +31,7 @@ const (
 )
 
 var instructions = map[remedy]string{
+	repairBehavior:     "Проверить выражение и временные параметры алерта на синтетических данных. Изучи провалившиеся этапы в условиях цели и повтори поведенческий тест.",
 	investigate:        "Уточнить покрытие. Проверь метрики, фильтры и сведения о вычислении до изменения правил.",
 	restoreHealth:      "Восстановить вычисление алерта и проверить зависимые recording rules.",
 	adjustScope:        "Исправить область действия. Проверь селекторы и принадлежность к команде.",
@@ -84,7 +86,17 @@ func actionFor(s domain.Scenario) string {
 			if target.Reason != "" {
 				key += fmt.Sprintf(" (reason=%q)", target.Reason)
 			}
-			action := targetRemedy(target.Scope, checks[domain.Health], checks[domain.Exists])
+			h := checks[domain.Health]
+			if h == domain.Skipped && candidate.MatchMethod == "behavior" {
+				h = domain.Pass
+			}
+			action := targetRemedy(target.Scope, h, checks[domain.Exists])
+			if action == covered && target.Behavior == domain.Fail {
+				action = repairBehavior
+			}
+			if action == covered && target.Behavior == domain.Unknown {
+				action = investigate
+			}
 			if s.Status == domain.Unknown && action != covered {
 				action = investigate
 			}
@@ -141,7 +153,7 @@ func actionFor(s domain.Scenario) string {
 func renderHandoff(reports []domain.Report, rules []domain.Rule, profile domain.Profile, now time.Time) []byte {
 	var doc bytes.Buffer
 	doc.WriteString(handoffTitle)
-	fmt.Fprintf(&doc, "\nАудит от %s UTC. Профиль %q. Проверено workload — %d.\n", now.UTC().Format("2006-01-02 15:04:05"), profile.Name, len(reports))
+	fmt.Fprintf(&doc, "\nАудит от %s UTC. Профиль %q. Отчётов — %d.\n", now.UTC().Format("2006-01-02 15:04:05"), profile.Name, len(reports))
 	if profile.LabelSelector != "" {
 		fmt.Fprintf(&doc, "\nФильтр Deployment — %q.\n", profile.LabelSelector)
 	}
@@ -164,7 +176,11 @@ func renderHandoff(reports []domain.Report, rules []domain.Rule, profile domain.
 			tasks++
 			rule := byID[s.RuleID]
 			sem := rule.SemanticDefinition()
-			fmt.Fprintf(&doc, "\n## %s · %s/%s · %s\n\n%s\n", s.Status, w.Namespace, w.Name, s.RuleID, actionFor(s))
+			mode := ""
+			if report.Mode != "" {
+				mode = " · " + report.Mode
+			}
+			fmt.Fprintf(&doc, "\n## %s · %s/%s · %s%s\n\n%s\n", s.Status, w.Namespace, w.Name, s.RuleID, mode, actionFor(s))
 			doc.WriteString("\n### Данные аудита\n")
 			// Indented JSON keeps multiline expressions and error messages inside the evidence block.
 			evidence := map[string]any{
@@ -175,6 +191,12 @@ func renderHandoff(reports []domain.Report, rules []domain.Rule, profile domain.
 			}
 			if len(rule.Variants) > 0 {
 				evidence["any_of"] = rule.SemanticDefinitions()
+			}
+			if sem.Behavior != nil {
+				evidence["behavior"] = sem.Behavior
+			}
+			if sem.Mode == "behavior" {
+				delete(evidence, "expected_condition")
 			}
 			if sem.Mode != "" {
 				evidence["mode"] = sem.Mode

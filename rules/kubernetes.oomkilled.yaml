@@ -4,6 +4,7 @@ severity: critical
 detect:
   any_of:
     - metric: kube_pod_container_status_last_terminated_reason
+      behavior: {kind: binary, healthy: 1, failure: 1, recovery: 20m}
       labels:
         reason: OOMKilled
       condition:
@@ -11,6 +12,7 @@ detect:
         value: 0
       requires: {metric: kube_pod_container_status_last_terminated_timestamp, max_age: 15m, on: [namespace, pod, container]}
     - metric: container_oom_events_total
+      behavior: {kind: counter, healthy: 2, failure: 1, recovery: 20m}
       functions: {any_of: [increase, rate]}
       window: {min: 1m, max: 15m}
       condition: {detect_positive_delta: true}

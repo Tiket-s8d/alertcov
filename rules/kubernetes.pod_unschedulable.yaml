@@ -4,6 +4,7 @@ severity: critical
 detect:
   any_of:
     - metric: kube_pod_status_unschedulable
+      behavior: {kind: binary, healthy: 0, failure: 1, recovery: 20m}
       condition:
         operator: ">"
         value: 0

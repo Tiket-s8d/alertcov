@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -22,10 +23,11 @@ type ruleDocument struct {
 }
 
 type branch struct {
-	Metric    string            `yaml:"metric"`
-	Labels    map[string]string `yaml:"labels"`
-	Healthy   map[string]string `yaml:"healthy_labels"`
-	Reasons   []string          `yaml:"reasons"`
+	Behavior  *domain.BehaviorSpec `yaml:"behavior"`
+	Metric    string               `yaml:"metric"`
+	Labels    map[string]string    `yaml:"labels"`
+	Healthy   map[string]string    `yaml:"healthy_labels"`
+	Reasons   []string             `yaml:"reasons"`
 	Functions *struct {
 		AnyOf []string `yaml:"any_of"`
 	} `yaml:"functions"`
@@ -83,6 +85,40 @@ var metricName = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*$`)
 var labelName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
 func (b branch) compile() ([]domain.SemanticSpec, error) {
+	if v := b.Behavior; v != nil {
+		if v.Within != "" {
+			if d, err := time.ParseDuration(v.Within); err != nil || d < time.Second || d > 24*time.Hour {
+				return nil, fmt.Errorf("behavior.within must be between 1s and 24h")
+			}
+		}
+		d, err := time.ParseDuration(v.Recovery)
+		if err != nil || d < time.Second || d > 24*time.Hour {
+			return nil, fmt.Errorf("behavior.recovery must be between 1s and 24h")
+		}
+		if math.IsNaN(v.Healthy) || math.IsNaN(v.Failure) || math.IsInf(v.Healthy, 0) || math.IsInf(v.Failure, 0) {
+			return nil, fmt.Errorf("behavior values must be finite")
+		}
+		switch v.Kind {
+		case "binary":
+			if (v.Healthy != 0 && v.Healthy != 1) || (v.Failure != 0 && v.Failure != 1) {
+				return nil, fmt.Errorf("binary behavior expects 0 or 1")
+			}
+		case "counter":
+			if v.Healthy < 0 || v.Failure <= 0 {
+				return nil, fmt.Errorf("counter behavior needs nonnegative baseline and positive increment")
+			}
+		case "age":
+			if v.Healthy < 0 || v.Failure <= v.Healthy {
+				return nil, fmt.Errorf("age behavior expects increasing nonnegative ages in seconds")
+			}
+		case "gauge":
+		default:
+			return nil, fmt.Errorf("unsupported behavior.kind %q", v.Kind)
+		}
+		if v.Kind != "counter" && v.Healthy == v.Failure && b.Requires == nil {
+			return nil, fmt.Errorf("behavior healthy and failure samples must differ")
+		}
+	}
 	// An omitted healthy state must not activate defaults for legacy metrics.
 	if b.Healthy == nil {
 		b.Healthy = map[string]string{}
@@ -124,6 +160,11 @@ func (b branch) compile() ([]domain.SemanticSpec, error) {
 			return nil, fmt.Errorf("duplicate function %q", fn)
 		}
 		s := domain.SemanticSpec{Mode: fn, Metric: b.Metric, Labels: b.Labels, HealthyLabels: b.Healthy, Alternatives: b.Reasons, Requires: b.Requires}
+		s.Behavior = b.Behavior
+		if b.Behavior != nil && b.Functions == nil && b.Window == nil && b.Condition.Operator == "" && b.Condition.Value == nil && !b.Condition.Positive {
+			s.Mode = "behavior"
+			return []domain.SemanticSpec{s}, nil
+		}
 		switch fn {
 		case "raw", "age", "binary":
 			if b.Window != nil {

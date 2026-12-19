@@ -4,6 +4,7 @@ severity: warning
 detect:
   any_of:
     - metric: app_queue_depth
+      behavior: {kind: gauge, healthy: 100, failure: 101, within: 5m, recovery: 20m}
       functions: {any_of: [raw]}
       condition: {operator: ">", value: 100}
 scope:
