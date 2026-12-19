@@ -122,7 +122,7 @@ func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordi
 		return semanticAnalysis{}, err
 	}
 	switch semantic.Mode {
-	case "increase", "terminating":
+	case "increase", "rate", "terminating":
 		return analyzeTimedMetric(operand, condition, semantic, recordings, stack)
 	case "recent_oom":
 		return semanticAnalysis{}, fmt.Errorf("last OOM reason requires a matching recent termination timestamp")
@@ -211,8 +211,12 @@ func (result *semanticAnalysis) applyAggregation(node *metricsql.AggrFuncExpr) {
 }
 
 func traceMetric(expr metricsql.Expr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
+	counter := semantic.Mode == "increase" || semantic.Mode == "rate"
 	switch node := expr.(type) {
 	case *metricsql.MetricExpr:
+		if counter && isDirectSource(node, semantic.Metric) {
+			return semanticAnalysis{}, fmt.Errorf("raw counter requires %s over %s", semantic.Mode, semantic.Window)
+		}
 		return traceSelector(node, semantic, recordings, stack)
 	case *metricsql.AggrFuncExpr:
 		if !supportedAggregation(node) {
@@ -225,6 +229,9 @@ func traceMetric(expr metricsql.Expr, semantic domain.SemanticSpec, recordings r
 		result.applyAggregation(node)
 		return result, nil
 	case *metricsql.FuncExpr:
+		if counter {
+			return traceCounter(node, semantic, recordings, stack)
+		}
 		if node.Name != "max_over_time" || len(node.Args) != 1 {
 			return semanticAnalysis{}, fmt.Errorf("unsupported function %s", node.Name)
 		}
@@ -236,6 +243,9 @@ func traceMetric(expr metricsql.Expr, semantic domain.SemanticSpec, recordings r
 	case *metricsql.BinaryOpExpr:
 		if node.Op == "and" {
 			return analyzeLabelAnd(node, semantic, recordings, stack, false)
+		}
+		if counter {
+			return semanticAnalysis{}, fmt.Errorf("unsupported transformation of counter")
 		}
 		return analyzeCondition(node, semantic, recordings, stack)
 	default:

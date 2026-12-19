@@ -81,9 +81,6 @@ func validate(id string, r domain.Rule) error {
 	if r.Semantic == nil && id != "kubernetes.crashloop" {
 		return fmt.Errorf("%s: semantic definition required", id)
 	}
-	if len(r.Match.AlertNames) == 0 && len(r.Match.Labels) == 0 && !r.MatchesExpression() {
-		return fmt.Errorf("%s: at least one matcher is required", id)
-	}
 	for _, sem := range r.SemanticDefinitions() {
 		if !slices.Equal(sem.Alternatives, r.SemanticDefinition().Alternatives) {
 			return fmt.Errorf("%s: semantic alternatives must share the same required reasons", id)
@@ -134,7 +131,7 @@ func validateSemantic(s domain.SemanticSpec) error {
 		}
 		seen[reason] = true
 	}
-	if s.Mode == "recent_oom" || s.Mode == "increase" {
+	if s.Mode == "recent_oom" || s.Mode == "increase" || s.Mode == "rate" {
 		window, err := time.ParseDuration(s.Window)
 		if err != nil || window < time.Second {
 			return fmt.Errorf("positive window of at least 1s required")
@@ -156,8 +153,8 @@ func validateSemantic(s domain.SemanticSpec) error {
 		if c.Matches(0) || !c.Matches(1) {
 			return fmt.Errorf("condition must detect 1 and reject 0")
 		}
-	case "increase", "terminating":
-		if s.Mode == "increase" && c.Operator == ">" && c.Value == 0 {
+	case "increase", "rate", "terminating":
+		if s.Mode != "terminating" && c.Operator == ">" && c.Value == 0 {
 			return nil
 		}
 		if (c.Operator != ">" && c.Operator != ">=") || c.Value <= 0 {

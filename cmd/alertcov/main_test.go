@@ -156,6 +156,9 @@ func TestAuditEndToEnd(t *testing.T) {
 	if !strings.Contains(stderr.String(), "kubernetes.crashloop: no match in vmalert /api/v1/rules (alerts=1 recordings=0)") {
 		t.Fatalf("missing inventory diagnostics: %s", stderr.String())
 	}
+	t.Run("coverage label independence", func(t *testing.T) {
+		testCoverageLabels(t, kubeconfig, now)
+	})
 	profile := filepath.Join(t.TempDir(), "profile.yaml")
 	if err := os.WriteFile(profile, []byte("name: payments\nlabel_selector: 'team=payments'\nrules: [kubernetes.crashloop]\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -186,5 +189,63 @@ func TestAuditEndToEnd(t *testing.T) {
 	}
 	if err := run(context.Background(), []string{"validate", "--rules", "../../rules", "--profile", profile}, &stdout, &stderr); err == nil {
 		t.Fatal("expected validation error for malformed label_selector")
+	}
+}
+
+func testCoverageLabels(t *testing.T, kubeconfig, now string) {
+	// Only the output labels vary across these audits. Even the misleading
+	// alert with the built-in CrashLoop name must never enter the report.
+	var baseline string
+	for _, labels := range []string{`{}`, `{"coverage_rule":"kubernetes.oomkilled"}`, `{"coverage_rule":"kubernetes.crashloop"}`} {
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			switch req.URL.Path {
+			case "/api/v1/rules":
+				query := `increase(container_oom_events_total{container!="",container!="POD"}[5m]) > 0 and on(instance) node_labels{owner="team"}`
+				fmt.Fprintf(w, `{"status":"success","data":{"groups":[{"name":"team","interval":60,"rules":[
+					{"type":"alerting","name":"Custom","query":%q,"labels":%s,"health":"ok","lastEvaluation":%q},
+					{"type":"alerting","name":"KubePodCrashLooping","query":"up == 0","labels":%s,"health":"ok","lastEvaluation":%q}
+				]}]}}`, query, labels, now, labels, now)
+			case "/api/v1/query":
+				switch req.URL.Query().Get("query") {
+				case `container_oom_events_total{namespace="production"}`:
+					fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[
+						{"value":[1,"0"],"metric":{"__name__":"container_oom_events_total","namespace":"production","pod":"payment-123","container":"app","instance":"n1"}},
+						{"value":[1,"0"],"metric":{"__name__":"container_oom_events_total","namespace":"production","pod":"payment-123","container":"sidecar","instance":"n1"}}
+					]}}`)
+				case `node_labels{instance="n1"}`:
+					fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"1"],"metric":{"__name__":"node_labels","instance":"n1","owner":"team"}}]}}`)
+				default:
+					t.Errorf("unexpected query: %s", req.URL.Query().Get("query"))
+				}
+			default:
+				http.NotFound(w, req)
+			}
+		}))
+		args := []string{"audit", "--kubeconfig", kubeconfig, "--namespace", "production", "--vmalert", api.URL, "--vm", api.URL, "--rules", "../../rules", "--profile", "../../profiles/kubernetes-full.yaml", "--format", "json"}
+		var out, stderr bytes.Buffer
+		err := run(t.Context(), args, &out, &stderr)
+		api.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if baseline != "" && baseline != out.String() {
+			t.Fatalf("output changed with labels %s: %s", labels, out.String())
+		}
+		baseline = out.String()
+		var reports []domain.Report
+		if err := json.Unmarshal(out.Bytes(), &reports); err != nil {
+			t.Fatal(err)
+		}
+		if len(reports) != 1 || reports[0].Coverage.Pass != 1 || reports[0].Coverage.Unknown != 0 {
+			t.Fatalf("expected only OOM to pass: %s", baseline)
+		}
+		for _, s := range reports[0].Scenarios {
+			if s.RuleID == "kubernetes.oomkilled" && (s.Status != domain.Pass || s.Candidates[0].MatchMethod != "expression") {
+				t.Fatalf("OOM was not matched by query: %+v", s)
+			}
+			if s.RuleID == "kubernetes.crashloop" && (s.Status != domain.Fail || s.Candidates[0].Checks[0].Status != domain.Fail) {
+				t.Fatalf("metadata changed CrashLoop result: %+v", s)
+			}
+		}
 	}
 }

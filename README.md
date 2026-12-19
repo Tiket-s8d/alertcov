@@ -16,7 +16,7 @@ Go CLI для аудита правил vmalert, покрывающих Kubernet
 | Сценарий | Область | Что должно обнаруживать правило |
 | --- | --- | --- |
 | [CrashLoopBackOff](rules/kubernetes.crashloop.yaml) | Контейнер | Ожидание с причиной CrashLoopBackOff |
-| [OOMKilled](rules/kubernetes.oomkilled.yaml) | Контейнер | Последнее завершение по OOMKilled за 15 минут или рост счётчика OOM за 5 либо 15 минут |
+| [OOMKilled](rules/kubernetes.oomkilled.yaml) | Контейнер | Последнее завершение по OOMKilled за 15 минут или рост счётчика OOM за 5, 10 либо 15 минут |
 | [Частые перезапуски](rules/kubernetes.frequent_restarts.yaml) | Контейнер | Как минимум 3 перезапуска за 15 минут |
 | [Загрузка образа](rules/kubernetes.image_pull_failed.yaml) | Контейнер | ErrImagePull и ImagePullBackOff |
 | [Ошибка запуска](rules/kubernetes.container_start_failed.yaml) | Контейнер | CreateContainerConfigError и CreateContainerError |
@@ -110,13 +110,6 @@ semantic:
   condition:
     operator: ">"
     value: 0
-match:
-  expression: true
-  alert_names:
-    - KubePodCrashLooping
-    - PodCrashLooping
-  labels:
-    coverage_rule: kubernetes.crashloop
 scope:
   resource: container
 checks:
@@ -129,12 +122,14 @@ checks:
 
 Поле `semantic_alternatives` содержит список дополнительных вариантов в том же формате, что и `semantic`. Для каждого контейнера достаточно одного варианта с успешными Exists, Scope и Health. Все варианты вместе дают один сценарий. Если задан список обязательных `reasons`, он должен совпадать у всех вариантов.
 
-В [правиле OOMKilled](rules/kubernetes.oomkilled.yaml) можно добавить ещё одно окно, скопировав вариант `increase` и изменив `window`. Простое сравнение накопленного счётчика с нулём даёт UNKNOWN, поскольку событие могло произойти давно.
+В [правиле OOMKilled](rules/kubernetes.oomkilled.yaml) заданы три условия для `container_oom_events_total`. Для каждого доступны окна 5, 10 и 15 минут. YAML-якоря позволяют добавить окно одной строкой, например `- {<<: *increase, window: 20m}`. Простое сравнение накопленного счётчика с нулём даёт UNKNOWN, поскольку событие могло произойти давно.
 
-Для режимов `increase`, `recent_oom` и `terminating` нужны прямые селекторы и точное совпадение порогов и окон. Поддерживаемые формы выражений для полного профиля
+Анализатор сверяет операцию, порог и длительность окна с каждым вариантом правила. Для `increase` и `rate` он также раскрывает recording rules, которые вычисляют прирост или скорость по исходному счётчику. Полный профиль распознаёт следующие формы выражений.
 
 ```promql
 increase(container_oom_events_total[5m]) > 0
+increase(container_oom_events_total{container!="",container!="POD"}[10m]) >= 1
+rate(container_oom_events_total[15m]) > 0
 sum by (namespace, pod) (increase(container_oom_events_total[15m])) > 0
 
 increase(kube_pod_container_status_restarts_total[15m]) >= 3
@@ -148,7 +143,9 @@ time() - kube_pod_deletion_timestamp > 900
 
 Литеральное регулярное выражение в `__name__` распознаётся как точное имя метрики. Когда шаблон может выбрать несколько метрик, совпадение требует дополнительной проверки.
 
-Анализатор распознаёт сценарий по AST MetricsQL с учётом метрики, фильтров, сравнений и преобразований. Имя и labels остаются дополнительными способами сопоставления для существующих правил. Поле `match_method` в JSON показывает источник совпадения: `expression`, `recording_rule`, `name`, `labels` или `expression_hint`. Последний означает, что выражение содержит подходящий селектор, но его полную семантику пока нельзя подтвердить. В этом случае Exists и Scope получают UNKNOWN при отсутствии явного совпадения по имени или labels. Идентификатор соответствует имени файла без расширения.
+Анализатор разбирает выражение PromQL/MetricsQL в синтаксическое дерево и проверяет метрику, фильтры, преобразования и сравнения. Имя алерта и его выходные метки, включая `coverage_rule`, не влияют на статус. Блок `match` в старых YAML принимается для совместимости и игнорируется при подборе алертов. Селекторы внутри запроса, включая `reason`, `namespace` и `owner`, участвуют в проверке.
+
+В JSON `match_method` принимает значение `expression` для прямого совпадения или `recording_rule` для раскрытого правила записи. Если найдена подходящая метрика, но условие подтвердить нельзя, метод `expression_hint` даёт UNKNOWN на этапе Exists. Например, `up == 0` с меткой `coverage_rule: kubernetes.oomkilled` при отсутствии других алертов даёт FAIL, а `increase(container_oom_events_total[5m]) > 0` проходит Exists без меток алерта. В `--details` видны исходное выражение и подтверждённый критерий.
 
 `profiles/kubernetes-deployment.yaml` объединяет сценарии:
 
@@ -162,7 +159,7 @@ rules:
 
 ## Семантика проверок
 
-1. **Exists** — совпадающий алерт найден в загруженных правилах vmalert.
+1. **Exists** — выражение загруженного правила vmalert соответствует одному из условий сценария.
 2. **Scope** — анализатор проверяет применимость к каждой требуемой цели с учётом фильтров, регулярных выражений и OR-групп.
 3. **Health** — последнее успешное вычисление алерта и известных recording rules по цепочке находится в интервале `2 × group.interval + 30s`, timestamp и интервал присутствуют.
 

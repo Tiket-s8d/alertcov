@@ -8,13 +8,6 @@ semantic:
   condition:
     operator: ">"
     value: 0
-match:
-  expression: true
-  alert_names:
-    - KubePodCrashLooping
-    - PodCrashLooping
-  labels:
-    coverage_rule: kubernetes.crashloop
 scope:
   resource: container
 checks:

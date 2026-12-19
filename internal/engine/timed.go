@@ -15,41 +15,31 @@ func analyzeTimedMetric(operand metricsql.Expr, condition domain.Condition, sema
 	if condition != semantic.Condition {
 		return semanticAnalysis{}, fmt.Errorf("expected %s %g for %s", semantic.Condition.Operator, semantic.Condition.Value, semantic.Mode)
 	}
-	if agg, ok := operand.(*metricsql.AggrFuncExpr); ok && semantic.Mode == "increase" {
-		if !supportedAggregation(agg) {
-			return semanticAnalysis{}, fmt.Errorf("unsupported increase aggregation")
-		}
-		result, err := analyzeTimedMetric(agg.Args[0], condition, semantic, recordings, stack)
-		if err != nil {
-			return result, err
-		}
-		result.applyAggregation(agg)
-		return result, nil
+	if semantic.Mode != "terminating" {
+		// Follow aggregations and recording rules down to the operation on
+		// the original counter. A raw selector cannot satisfy this check.
+		return traceMetric(operand, semantic, recordings, stack)
 	}
-	var source *metricsql.MetricExpr
-	if semantic.Mode == "terminating" {
-		source = ageSource(operand)
-		if source == nil {
-			return semanticAnalysis{}, fmt.Errorf("expected time() minus the deletion timestamp")
-		}
-	} else {
-		fn, ok := operand.(*metricsql.FuncExpr)
-		if !ok || fn.Name != "increase" || len(fn.Args) != 1 {
-			return semanticAnalysis{}, fmt.Errorf("expected increase over %s", semantic.Window)
-		}
-		rollup, ok := fn.Args[0].(*metricsql.RollupExpr)
-		window, err := time.ParseDuration(semantic.Window)
-		if !ok || err != nil || window <= 0 || rollup.Window == nil || rollup.Window.Duration(0) != window.Milliseconds() ||
-			rollup.Offset != nil || rollup.At != nil || rollup.ForSubquery() {
-			return semanticAnalysis{}, fmt.Errorf("expected a fixed increase window of %s", semantic.Window)
-		}
-		source, _ = rollup.Expr.(*metricsql.MetricExpr)
-		if source == nil {
-			return semanticAnalysis{}, fmt.Errorf("expected a counter selector inside increase")
-		}
+	source := ageSource(operand)
+	if source == nil || !isDirectSource(source, semantic.Metric) {
+		return semanticAnalysis{}, fmt.Errorf("expected time() minus %s", semantic.Metric)
 	}
-	if !isDirectSource(source, semantic.Metric) {
-		return semanticAnalysis{}, fmt.Errorf("expected direct selector for %s", semantic.Metric)
+	return traceSelector(source, semantic, recordings, stack)
+}
+
+func traceCounter(fn *metricsql.FuncExpr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
+	if fn.Name != semantic.Mode || len(fn.Args) != 1 {
+		return semanticAnalysis{}, fmt.Errorf("expected %s over %s", semantic.Mode, semantic.Window)
+	}
+	rollup, ok := fn.Args[0].(*metricsql.RollupExpr)
+	window, err := time.ParseDuration(semantic.Window)
+	if !ok || err != nil || window <= 0 || rollup.Window == nil || rollup.Window.Duration(0) != window.Milliseconds() ||
+		rollup.Offset != nil || rollup.At != nil || rollup.ForSubquery() {
+		return semanticAnalysis{}, fmt.Errorf("expected a fixed %s window of %s", semantic.Mode, semantic.Window)
+	}
+	source, ok := rollup.Expr.(*metricsql.MetricExpr)
+	if !ok || !isDirectSource(source, semantic.Metric) {
+		return semanticAnalysis{}, fmt.Errorf("expected direct selector for %s inside %s", semantic.Metric, semantic.Mode)
 	}
 	return traceSelector(source, semantic, recordings, stack)
 }

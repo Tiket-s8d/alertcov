@@ -23,6 +23,8 @@ type CheckSpec struct {
 	Type CheckType `yaml:"type"`
 }
 
+// Match is accepted for compatibility with existing YAML. The matcher
+// always evaluates the semantic definition, including legacy CrashLoop.
 type Match struct {
 	AlertNames []string          `yaml:"alert_names"`
 	Labels     map[string]string `yaml:"labels"`
@@ -71,10 +73,6 @@ func (r Rule) SemanticDefinition() SemanticSpec {
 
 func (r Rule) SemanticDefinitions() []SemanticSpec {
 	return append([]SemanticSpec{r.SemanticDefinition()}, r.Variants...)
-}
-
-func (r Rule) MatchesExpression() bool {
-	return r.Match.Expression || r.Semantic != nil
 }
 
 func (c Condition) Matches(value float64) bool {

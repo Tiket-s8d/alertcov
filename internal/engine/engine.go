@@ -24,21 +24,6 @@ type Engine struct {
 	Now          time.Time
 }
 
-func metadataMatch(rule domain.Rule, alert domain.Alert) string {
-	if slices.Contains(rule.Match.AlertNames, alert.Name) {
-		return "name"
-	}
-	if len(rule.Match.Labels) == 0 {
-		return ""
-	}
-	for k, v := range rule.Match.Labels {
-		if alert.Labels[k] != v {
-			return ""
-		}
-	}
-	return "labels"
-}
-
 type MatchedAlert struct {
 	alert        domain.Alert
 	semantic     domain.SemanticSpec
@@ -46,54 +31,44 @@ type MatchedAlert struct {
 	analysisErr  error
 	hintSelector *metricsql.MetricExpr
 	method       string
-	exists       domain.Status
 }
 
-// MatchAlerts parses each rule once before auditing workloads.
+// MatchAlerts uses the query and its recording rules. Alert names and
+// output labels cannot establish which failure the query detects.
 func MatchAlerts(rule domain.Rule, alerts []domain.Alert, recordingRules ...domain.Alert) []MatchedAlert {
 	var matches []MatchedAlert
 	definitions := rule.SemanticDefinitions()
 	recordings := indexRecordings(recordingRules)
 	for _, alert := range alerts {
-		method := metadataMatch(rule, alert)
-		if method == "" && !rule.MatchesExpression() {
+		if alert.DatasourceType != "" && alert.DatasourceType != "prometheus" {
 			continue
 		}
-		match := MatchedAlert{alert: alert, semantic: definitions[0], method: method, exists: domain.Pass}
-		if alert.DatasourceType != "" && alert.DatasourceType != "prometheus" {
-			match.analysisErr = fmt.Errorf("unsupported datasource")
-		} else {
-			expr, err := metricsql.Parse(alert.Query)
-			match.analysisErr = err
-			if err == nil {
-				for i, semantic := range definitions {
-					analysis, analysisErr := analyzeCondition(expr, semantic, recordings, map[string]bool{})
-					if i == 0 {
-						match.analysis, match.analysisErr = analysis, analysisErr
-					}
-					if !rule.MatchesExpression() {
-						break
-					}
-					if analysisErr == nil && containsSource(analysis.selector, semantic, nil, map[string]bool{}) {
-						match.semantic, match.analysis, match.analysisErr = semantic, analysis, nil
-						match.exists = domain.Pass
-						match.method = "expression"
-						if len(match.analysis.dependencies) > 0 {
-							match.method = "recording_rule"
-						}
-						break
-					}
-					if analysisErr != nil && containsSource(expr, semantic, recordings, map[string]bool{}) && match.method != "expression_hint" {
-						match.semantic, match.analysis, match.analysisErr = semantic, analysis, analysisErr
-						if method == "" {
-							match.method, match.exists = "expression_hint", domain.Unknown
-						}
-					}
-				}
-				if match.analysisErr != nil && match.method != "" {
-					match.hintSelector = directHintSelector(expr, match.semantic, recordings)
-				}
+		expr, err := metricsql.Parse(alert.Query)
+		if err != nil {
+			continue
+		}
+		var match MatchedAlert
+		for _, semantic := range definitions {
+			if !containsSource(expr, semantic, recordings, map[string]bool{}) {
+				continue
 			}
+			analysis, err := analyzeCondition(expr, semantic, recordings, map[string]bool{})
+			if err != nil {
+				// A later alternative can still prove this expression.
+				if match.method == "" {
+					match = MatchedAlert{alert: alert, semantic: semantic, method: "expression_hint",
+						analysisErr: err, hintSelector: directHintSelector(expr, semantic, recordings)}
+				}
+				continue
+			}
+			if !containsSource(analysis.selector, semantic, nil, map[string]bool{}) {
+				continue
+			}
+			match = MatchedAlert{alert: alert, semantic: semantic, analysis: analysis, method: "expression"}
+			if len(analysis.dependencies) > 0 {
+				match.method = "recording_rule"
+			}
+			break
 		}
 		if match.method != "" {
 			matches = append(matches, match)
@@ -125,6 +100,24 @@ func directHintSelector(expr metricsql.Expr, sem domain.SemanticSpec, recordings
 		return nil
 	}
 	return selector
+}
+
+func (a MatchedAlert) existenceCheck() domain.Check {
+	if a.analysisErr != nil {
+		return domain.Check{Type: domain.Exists, Status: domain.Unknown, Reason: "source metric found, alert condition unconfirmed"}
+	}
+	spec := a.semantic
+	signal := spec.Metric
+	switch spec.Mode {
+	case "increase", "rate":
+		signal = fmt.Sprintf("%s(%s[%s])", spec.Mode, spec.Metric, spec.Window)
+	case "terminating":
+		signal = "time() - " + spec.Metric
+	case "recent_oom":
+		signal += " (OOMKilled within " + spec.Window + ")"
+	}
+	reason := fmt.Sprintf("loaded alert matched by %s (criterion: %s %s %g)", a.method, signal, spec.Condition.Operator, spec.Condition.Value)
+	return domain.Check{Type: domain.Exists, Status: domain.Pass, Reason: reason}
 }
 
 func health(a domain.Alert, now time.Time) domain.Check {
@@ -410,6 +403,7 @@ func (e Engine) Evaluate(ctx context.Context, w domain.Workload, r domain.Rule, 
 			}
 		}
 		scopeStatus := summarize(perContainer)
+		exists := a.existenceCheck()
 		counts := map[domain.Status]int{}
 		targets := make([]domain.TargetFinding, 0, len(perContainer))
 		for i, status := range perContainer {
@@ -418,14 +412,14 @@ func (e Engine) Evaluate(ctx context.Context, w domain.Workload, r domain.Rule, 
 			if h.Status == domain.Fail || status == domain.Fail {
 				continue
 			}
-			if h.Status == domain.Pass && status == domain.Pass {
+			if exists.Status == domain.Pass && h.Status == domain.Pass && status == domain.Pass {
 				combined[i] = domain.Pass
 			} else if combined[i] != domain.Pass {
 				combined[i] = domain.Unknown
 			}
 		}
 		s.Candidates = append(s.Candidates, domain.Candidate{Alert: a.alert.Name, Group: a.alert.Group, ID: a.alert.ID, Expression: a.alert.Query, ResolvedSelector: resolvedSelector, MatchMethod: a.method, RecordingRules: dependencies, Targets: targets, Checks: []domain.Check{
-			{Type: domain.Exists, Status: a.exists, Reason: "loaded alert matched by " + a.method},
+			exists,
 			{Type: domain.Scope, Status: scopeStatus, Reason: fmt.Sprintf("%s (%d covered, %d excluded, %d unknown)", reason, counts[domain.Pass], counts[domain.Fail], counts[domain.Unknown])},
 			h,
 		}})

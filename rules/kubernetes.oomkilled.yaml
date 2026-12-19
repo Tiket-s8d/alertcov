@@ -11,14 +11,23 @@ semantic:
     operator: ">"
     value: 0
 semantic_alternatives:
-  - metric: container_oom_events_total
+  - &increase
+    metric: container_oom_events_total
     mode: increase
     window: 5m
     condition: {operator: ">", value: 0}
-  - metric: container_oom_events_total
-    mode: increase
-    window: 15m
-    condition: {operator: ">", value: 0}
+  - {<<: *increase, window: 10m}
+  - {<<: *increase, window: 15m}
+  - &one_event
+    <<: *increase
+    condition: {operator: ">=", value: 1}
+  - {<<: *one_event, window: 10m}
+  - {<<: *one_event, window: 15m}
+  - &rate
+    <<: *increase
+    mode: rate
+  - {<<: *rate, window: 10m}
+  - {<<: *rate, window: 15m}
 scope:
   resource: container
 checks:

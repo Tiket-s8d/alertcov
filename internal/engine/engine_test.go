@@ -34,7 +34,7 @@ func TestCrashloopCoverage(t *testing.T) {
 		{"external label", []domain.Alert{alert(base + `,team="payments"} > 0`)}, domain.Unknown},
 		{"join", []domain.Alert{alert(base + `} * on(pod) group_left() info > 0`)}, domain.Unknown},
 		{"boolean", []domain.Alert{alert(base + `} > bool 0`)}, domain.Unknown},
-		{"recording", []domain.Alert{alert("recorded_crashloop > 0")}, domain.Unknown},
+		{"name alone with missing recording", []domain.Alert{alert("recorded_crashloop > 0")}, domain.Fail},
 		{"stale", []domain.Alert{stale}, domain.Fail},
 		{"missing", nil, domain.Fail},
 	}
@@ -45,6 +45,31 @@ func TestCrashloopCoverage(t *testing.T) {
 				t.Fatalf("got %s, want %s: %+v", got.Status, tt.want, got)
 			}
 		})
+	}
+}
+
+func TestLegacyCrashLoopAlwaysChecksQuery(t *testing.T) {
+	e := Engine{Now: time.Now()}
+	w := domain.Workload{Namespace: "prod", Replicas: 1, Containers: []domain.Container{{Pod: "api", Name: "app"}}}
+	r := domain.Rule{ID: "kubernetes.crashloop", Match: domain.Match{Labels: map[string]string{"coverage_rule": "kubernetes.crashloop"}}}
+	for _, tc := range []struct {
+		query string
+		want  domain.Status
+	}{
+		{metric + `{reason="CrashLoopBackOff"} > 0`, domain.Pass},
+		{metric + `{reason="CrashLoopBackOff"} == 0`, domain.Unknown},
+		{metric + `{reason="ImagePullBackOff"} > 0`, domain.Fail},
+		{metric + `{reason="CrashLoopBackOff",namespace="other"} > 0`, domain.Fail},
+		{`up == 0`, domain.Fail},
+		{`broken(`, domain.Fail},
+	} {
+		for _, labels := range []map[string]string{nil, r.Match.Labels} {
+			a := domain.Alert{Name: "custom", Query: tc.query, Labels: labels, Health: "ok", LastEvaluation: e.Now, Interval: time.Minute}
+			got := e.Evaluate(t.Context(), w, r, MatchAlerts(r, []domain.Alert{a}))
+			if got.Status != tc.want || got.Candidates[0].Checks[0].Status != tc.want {
+				t.Errorf("query %q labels %v: got %+v, want %s", tc.query, labels, got, tc.want)
+			}
+		}
 	}
 }
 
@@ -172,7 +197,9 @@ func TestRecordingRuleAnalysis(t *testing.T) {
 	cycle := []domain.Alert{recording("first", "second"), recording("second", "first")}
 	known := recording("Crash", "first > 0")
 	got := e.Evaluate(context.Background(), w, r, MatchAlerts(r, []domain.Alert{known}, cycle...))
-	if got.Status != domain.Unknown {
+	// The cycle contains no path to the required metric. Its alert name
+	// must not make it a candidate for this specific failure.
+	if got.Status != domain.Fail || got.Candidates[0].Alert != "" {
 		t.Fatalf("cycle: %+v", got)
 	}
 }
