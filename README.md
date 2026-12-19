@@ -35,6 +35,8 @@ Go CLI для аудита правил vmalert, покрывающих Kubernet
 
 Требования — Go 1.24.4 или новее, доступ к Kubernetes API, vmalert и VictoriaMetrics. Работает с обычным kubeconfig и текущим контекстом. У Kubernetes-учётной записи должны быть права `list` на Deployments, ReplicaSets и Pods в проверяемых namespace.
 
+Для сверки меток нод нужно кластерное право `list` на `nodes`. Если хотя бы один выбранный Pod назначен на ноду, аудитор один раз читает `GET /api/v1/nodes`. При отказе Kubernetes CLI пишет предупреждение в stderr и продолжает проверку по доступным данным Pod и VictoriaMetrics.
+
 Выполнять команды из каталога проекта.
 
 ```sh
@@ -187,6 +189,22 @@ sum by (namespace, pod) (kube_pod_container_status_waiting_reason{reason="CrashL
 ```
 
 Анализатор прослеживает цепочку до исходной метрики, учитывает селекторы на сохранённых labels и проверяет состояние вычисления всех раскрытых recording rules. В JSON и подробном отчёте выводятся их имена. При неоднозначной ссылке, цикле, потере необходимого label или неподдерживаемом преобразовании подтверждение покрытия недоступно. Recording rules с произвольными изменениями labels пока не раскрываются.
+
+### Диагностика меток Pod и Node
+
+Флаг `--details` показывает условия по каждому Pod и контейнеру. Например, для `and on(instance) node_labels{owner="team"}` при неверном владельце вывод выглядит так.
+
+```text
+FAIL api-b/app node=worker-b
+  PASS and on(instance) node_labels — instance="10.0.0.2:10250", Pod hostIP="10.0.0.2"
+  FAIL node_labels{owner="team"} — actual="other", Kubernetes Node owner="other"
+```
+
+В JSON эти данные находятся в `scenarios[].candidates[].targets[].node` и `conditions`. В отчёт попадают только проверяемые метки Pod и Node. Если все правила исключены статическими селекторами, аудитор показывает пример исключающего условия.
+
+Аудитор определяет ноду по `spec.nodeName` и сверяет значения из VictoriaMetrics с метками соответствующего объекта Kubernetes. В `kube_pod_labels` и `kube_node_labels` метка `example.org/team-name` сопоставляется с `label_example_org_team_name`. Для `pod_labels` и `node_labels` также поддерживаются исходные имена меток, например `owner`. При неоднозначном преобразовании имени аудитор использует данные метрики.
+
+`FAIL` означает, что доступные серии исключают цель. Если метрика проходит фильтр, но значение противоречит известной метке Kubernetes, результат `UNKNOWN`. Отсутствие серии или ключа соединения также даёт `UNKNOWN`. Для `on(instance)` аудитор проверяет реальное значение `instance` с обеих сторон и показывает `hostIP` для диагностики.
 
 ### Фильтры по instance, node и namespace
 

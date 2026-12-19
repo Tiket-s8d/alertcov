@@ -16,7 +16,7 @@ type semanticAnalysis struct {
 	preservedLabels map[string]bool // nil means source labels are retained
 	mayExceedOne    bool
 	dependencies    []domain.Alert
-	podLabelGates   []podLabelGate
+	podLabelGates   []labelGate
 	labelGates      []labelGate
 }
 
@@ -132,7 +132,7 @@ func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordi
 		return semanticAnalysis{}, fmt.Errorf("unsupported semantic mode %q", semantic.Mode)
 	}
 	if condition.Matches(0) != semantic.Condition.Matches(0) || condition.Matches(1) != semantic.Condition.Matches(1) {
-		return semanticAnalysis{}, fmt.Errorf("comparison does not detect the configured failure state")
+		return semanticAnalysis{}, fmt.Errorf("comparison %s %g must detect 1 and reject 0", condition.Operator, condition.Value)
 	}
 	result, err := traceMetric(operand, semantic, recordings, stack)
 	if err != nil {

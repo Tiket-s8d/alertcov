@@ -179,158 +179,145 @@ func evalSelector(m *metricsql.MetricExpr, labels map[string]string, complete bo
 	return best
 }
 
-func staticScope(a MatchedAlert, labels map[string]string) domain.Status {
+func staticScope(a MatchedAlert, labels map[string]string) scopeResult {
 	if a.analysisErr != nil {
 		if a.hintSelector != nil && evalSelector(a.hintSelector, labels, false) == domain.Fail {
-			return domain.Fail
+			return selectorResult(a.hintSelector, labels, false, domain.PodContext{})
 		}
-		return domain.Unknown
+		return unknown("expression", a.analysisErr.Error())
 	}
-	status := evalSelector(a.analysis.selector, labels, false)
-	if status == domain.Fail {
-		return status
+	result := selectorResult(a.analysis.selector, labels, false, domain.PodContext{})
+	if result.status == domain.Fail {
+		return result
 	}
-	for _, gate := range a.analysis.labelGates {
-		// Only labels listed in on(...) must agree across both sides.
-		right := map[string]string{"__name__": gate.metric}
-		for _, key := range gate.keys {
-			if value := labels[key]; value != "" {
-				right[key] = value
+	for _, gates := range [][]labelGate{a.analysis.labelGates, a.analysis.podLabelGates} {
+		for _, gate := range gates {
+			// Only on(...) keys must agree across both sides.
+			right := map[string]string{"__name__": gate.metric}
+			for _, key := range gate.keys {
+				if value := labels[key]; value != "" {
+					right[key] = value
+				}
+			}
+			if evalSelector(gate.selector, right, false) == domain.Fail {
+				return selectorResult(gate.selector, right, false, domain.PodContext{})
 			}
 		}
-		if evalSelector(gate.selector, right, false) == domain.Fail {
-			return domain.Fail
-		}
 	}
-	for _, gate := range a.analysis.podLabelGates {
-		right := map[string]string{"__name__": "kube_pod_labels", "pod": labels["pod"]}
-		if gate.matchNamespace {
-			right["namespace"] = labels["namespace"]
-		}
-		if evalSelector(gate.selector, right, false) == domain.Fail {
-			return domain.Fail
-		}
-	}
-	return status
+	return result
 }
 
-func (e Engine) scope(ctx context.Context, w domain.Workload, a MatchedAlert, result []domain.Status) ([]domain.Status, string) {
-	result, reason := e.sourceScope(ctx, w, a, result)
-	for _, gate := range a.analysis.labelGates {
-		reason += fmt.Sprintf("; and on(%s) %s", strings.Join(gate.keys, ","), gate.selector.AppendString(nil))
-	}
-	if a.analysisErr == nil {
-		for _, gate := range a.analysis.podLabelGates {
-			reason += "; " + e.applyPodLabelGate(ctx, w, gate, result)
-		}
-	}
-	return result, reason
-}
-
-func (e Engine) sourceScope(ctx context.Context, w domain.Workload, a MatchedAlert, result []domain.Status) ([]domain.Status, string) {
+func (e Engine) scope(ctx context.Context, w domain.Workload, a MatchedAlert, result []scopeResult) string {
 	if a.analysisErr != nil {
 		var conflict *vectorMatchingError
 		if errors.As(a.analysisErr, &conflict) {
 			for i := range result {
-				result[i] = domain.Fail
+				result[i] = scopeResult{status: domain.Fail}
+				result[i].add(domain.Fail, "vector matching", conflict.Error())
 			}
 		}
-		return result, a.analysisErr.Error()
+		return a.analysisErr.Error()
 	}
-	m := a.analysis.selector
 	gates := a.analysis.labelGates
-	var gateErr error
-	needsSource := make([]bool, len(result))
-	needsMetrics := false
+	var dynamic []int
 	for i, c := range w.Containers {
-		if result[i] == domain.Fail {
+		if result[i].status == domain.Fail {
 			continue
 		}
-		if result[i] == domain.Pass && len(gates) == 0 {
+		if result[i].status == domain.Pass && len(gates) == 0 {
 			continue
 		}
 		labels := e.labels(w, c, a.semantic)
-		if result[i] == domain.Unknown || slices.ContainsFunc(gates, func(g labelGate) bool { return !g.hasKeys(labels) }) {
-			result[i] = domain.Unknown
-			needsSource[i], needsMetrics = true, true
+		if result[i].status == domain.Unknown || slices.ContainsFunc(gates, func(g labelGate) bool { return !g.hasKeys(labels) }) {
+			dynamic = append(dynamic, i)
 			continue
 		}
-		status, err := e.checkGates(ctx, w, gates, labels)
-		result[i] = status
-		if err != nil {
-			gateErr = err
+		result[i].and(e.checkGates(ctx, w, gates, labels))
+	}
+	if len(dynamic) > 0 {
+		rows, err := e.sourceRows(ctx, w, a.semantic)
+		for _, i := range dynamic {
+			result[i] = e.observedScope(ctx, w, w.Containers[i], a, rows, err)
 		}
 	}
-	if len(gates) > 0 && e.Metrics == nil {
-		return result, "VictoriaMetrics unavailable for label matching"
+	for _, gate := range a.analysis.podLabelGates {
+		e.applyPodLabelGate(ctx, w, gate, result)
 	}
-	if !needsMetrics && len(gates) > 0 {
-		if gateErr != nil {
-			return result, "VictoriaMetrics: " + gateErr.Error()
-		}
-		return result, "label matching; missing matching series are UNKNOWN"
+	if len(dynamic) == 0 && len(gates) == 0 && len(a.analysis.podLabelGates) == 0 {
+		return "static selector analysis"
 	}
-	if !needsMetrics || e.Metrics == nil {
-		return result, "static selector analysis"
+	return "selector and label checks per target"
+}
+
+func (e Engine) sourceRows(ctx context.Context, w domain.Workload, sem domain.SemanticSpec) ([]map[string]string, error) {
+	if e.Metrics == nil {
+		return nil, fmt.Errorf("VictoriaMetrics unavailable")
 	}
-	query := a.semantic.Metric + "{namespace=" + strconv.Quote(w.Namespace)
-	keys := make([]string, 0, len(a.semantic.Labels))
-	for key := range a.semantic.Labels {
+	query := sem.Metric + "{namespace=" + strconv.Quote(w.Namespace)
+	keys := make([]string, 0, len(sem.Labels))
+	for key := range sem.Labels {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		query += "," + key + "=" + strconv.Quote(a.semantic.Labels[key])
+		query += "," + key + "=" + strconv.Quote(sem.Labels[key])
 	}
 	if e.ClusterLabel != "" {
 		query += "," + e.ClusterLabel + "=" + strconv.Quote(w.Cluster)
 	}
 	query += "}"
-	rows, err := e.Metrics.QueryLabels(ctx, query, e.Now)
-	if err != nil {
-		return result, "selector analysis; VictoriaMetrics: " + err.Error()
-	}
-	for i, c := range w.Containers {
-		if !needsSource[i] {
+	return e.Metrics.QueryLabels(ctx, query, e.Now)
+}
+
+func (e Engine) observedScope(ctx context.Context, w domain.Workload, c domain.Container, a MatchedAlert, rows []map[string]string, queryErr error) scopeResult {
+	pod := w.Pods[c.Pod]
+	var best scopeResult
+	for _, row := range rows {
+		if row["namespace"] != w.Namespace || row["pod"] != c.Pod || row["container"] != c.Name || row["__name__"] != a.semantic.Metric {
 			continue
 		}
-		seen, uncertain := false, false
-		for _, row := range rows {
-			if row["namespace"] != w.Namespace || row["pod"] != c.Pod || row["container"] != c.Name {
-				continue
-			}
-			valid := row["__name__"] == a.semantic.Metric && (c.Reason == "" || row["reason"] == c.Reason)
-			for key, value := range a.semantic.Labels {
-				valid = valid && row[key] == value
-			}
-			if !valid {
-				continue
-			}
-			if e.ClusterLabel != "" && row[e.ClusterLabel] != w.Cluster {
-				continue
-			}
-			if evalSelector(m, row, true) != domain.Pass {
-				continue
-			}
-			seen = true
-			status, err := e.checkGates(ctx, w, gates, row)
-			if err != nil {
-				gateErr = err
-			}
-			uncertain = uncertain || status == domain.Unknown
-			if status == domain.Pass {
-				result[i] = domain.Pass
+		if (c.Reason != "" && row["reason"] != c.Reason) || (e.ClusterLabel != "" && row[e.ClusterLabel] != w.Cluster) {
+			continue
+		}
+		valid := true
+		for key, value := range a.semantic.Labels {
+			if row[key] != value {
+				valid = false
 				break
 			}
 		}
-		if seen && !uncertain && result[i] != domain.Pass {
-			result[i] = domain.Fail
+		if !valid {
+			continue
 		}
+		if pod.UID != "" && row["uid"] != "" && pod.UID != row["uid"] {
+			best.alternative(unknown(a.semantic.Metric, fmt.Sprintf("series uid=%q differs from current Pod uid=%q", row["uid"], pod.UID)))
+			continue
+		}
+		if pod.NodeName != "" && row["node"] != "" && row["node"] != pod.NodeName {
+			best.alternative(unknown(a.semantic.Metric, fmt.Sprintf("series node=%q, Pod scheduled on %q", row["node"], pod.NodeName)))
+			continue
+		}
+		candidate := selectorResult(a.analysis.selector, row, true, pod)
+		if candidate.status != domain.Fail {
+			candidate.and(e.checkGates(ctx, w, a.analysis.labelGates, row))
+		}
+		if candidate.status == domain.Pass {
+			return candidate
+		}
+		best.alternative(candidate)
 	}
-	if gateErr != nil {
-		return result, "VictoriaMetrics: " + gateErr.Error()
+	if best.status != "" {
+		return best
 	}
-	return result, "static selectors and observed VictoriaMetrics labels; missing evidence is UNKNOWN"
+	reason := "no current source series for this target"
+	if queryErr != nil {
+		reason = "VictoriaMetrics: " + queryErr.Error()
+	}
+	missing := unknown(string(a.analysis.selector.AppendString(nil)), reason)
+	for _, gate := range a.analysis.labelGates {
+		missing.and(gate.unavailable(pod, "cannot resolve source join keys: "+strings.Join(gate.keys, ",")))
+	}
+	return missing
 }
 
 func (e Engine) labels(w domain.Workload, c domain.Container, semantic domain.SemanticSpec) map[string]string {
@@ -377,17 +364,21 @@ func (e Engine) Evaluate(ctx context.Context, w domain.Workload, r domain.Rule, 
 	for i := range combined {
 		combined[i] = domain.Fail
 	}
+	var excluded []scopeResult
 	for _, a := range alerts {
-		initial := make([]domain.Status, len(w.Containers))
+		perContainer := make([]scopeResult, len(w.Containers))
 		eligible := false
 		for i, target := range w.Containers {
-			initial[i] = staticScope(a, e.labels(w, target, a.semantic))
-			eligible = eligible || initial[i] != domain.Fail
+			perContainer[i] = staticScope(a, e.labels(w, target, a.semantic))
+			eligible = eligible || perContainer[i].status != domain.Fail
 		}
 		if !eligible {
+			if excluded == nil {
+				excluded = perContainer
+			}
 			continue
 		}
-		perContainer, reason := e.scope(ctx, w, a, initial)
+		reason := e.scope(ctx, w, a, perContainer)
 		h := health(a.alert, e.Now)
 		resolvedSelector := ""
 		if a.analysisErr == nil && a.analysis.selector != nil {
@@ -402,13 +393,18 @@ func (e Engine) Evaluate(ctx context.Context, w domain.Workload, r domain.Rule, 
 				h.Reason = "recording rule " + recording.Name + ": " + recordingHealth.Reason
 			}
 		}
-		scopeStatus := summarize(perContainer)
+		scopeStatus := domain.Pass
 		exists := a.existenceCheck()
 		counts := map[domain.Status]int{}
 		targets := make([]domain.TargetFinding, 0, len(perContainer))
-		for i, status := range perContainer {
+		for i, scope := range perContainer {
+			status := scope.status
+			if status == domain.Fail || scopeStatus == domain.Pass {
+				scopeStatus = status
+			}
 			counts[status]++
-			targets = append(targets, domain.TargetFinding{Container: w.Containers[i], Scope: status})
+			target := w.Containers[i]
+			targets = append(targets, domain.TargetFinding{Container: target, Scope: status, Node: w.Pods[target.Pod].NodeName, Conditions: scope.checks})
 			if h.Status == domain.Fail || status == domain.Fail {
 				continue
 			}
@@ -430,8 +426,21 @@ func (e Engine) Evaluate(ctx context.Context, w domain.Workload, r domain.Rule, 
 			s.Reason = "all matching alerts exclude this workload"
 		}
 		missing := domain.Candidate{Checks: []domain.Check{{Type: domain.Exists, Status: domain.Fail, Reason: s.Reason}, {Type: domain.Scope, Status: domain.Unknown, Reason: "no candidate"}, {Type: domain.Health, Status: domain.Unknown, Reason: "no candidate"}}}
-		for _, target := range w.Containers {
-			missing.Targets = append(missing.Targets, domain.TargetFinding{Container: target, Scope: domain.Unknown})
+		if excluded != nil {
+			missing.Checks[1] = domain.Check{Type: domain.Scope, Status: domain.Fail, Reason: "excluded by static selectors"}
+		}
+		for i, target := range w.Containers {
+			finding := domain.TargetFinding{Container: target, Scope: domain.Unknown, Node: w.Pods[target.Pod].NodeName}
+			if excluded != nil {
+				finding.Scope = domain.Fail
+				for _, check := range excluded[i].checks {
+					if check.Status == domain.Fail {
+						check.Reason += " (example from excluded rules)"
+						finding.Conditions = append(finding.Conditions, check)
+					}
+				}
+			}
+			missing.Targets = append(missing.Targets, finding)
 		}
 		s.Candidates = append(s.Candidates, missing)
 		return s

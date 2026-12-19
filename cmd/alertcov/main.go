@@ -140,9 +140,13 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
-	workloads, err := provider.Workloads(ctx, *kubeconfig, *namespace, *cluster, profile.LabelSelector)
+	snapshot, err := provider.LoadKubernetes(ctx, *kubeconfig, *namespace, *cluster, profile.LabelSelector)
 	if err != nil {
 		return err
+	}
+	workloads := snapshot.Workloads
+	if snapshot.NodeError != nil {
+		fmt.Fprintf(stderr, "warning: Kubernetes Node labels unavailable (list nodes): %v\n", snapshot.NodeError)
 	}
 	inventory, err := (provider.HTTP{Base: *vmAlert, Token: os.Getenv("ALERTCOV_VMALERT_TOKEN")}).Inventory(ctx)
 	if err != nil {
@@ -237,8 +241,16 @@ func printTable(out io.Writer, reports []domain.Report, details bool) error {
 						fmt.Fprintf(out, "      %s %s: %s\n", c.Status, c.Type, c.Reason)
 					}
 					for _, target := range a.Targets {
-						if target.Scope != domain.Pass {
-							fmt.Fprintf(out, "      %s %s\n", target.Scope, target.Container.String())
+						if target.Scope == domain.Pass && len(target.Conditions) == 0 {
+							continue
+						}
+						fmt.Fprintf(out, "      %s %s", target.Scope, target.Container.String())
+						if target.Node != "" {
+							fmt.Fprintf(out, " node=%s", target.Node)
+						}
+						fmt.Fprintln(out)
+						for _, condition := range target.Conditions {
+							fmt.Fprintf(out, "        %s %s — %s\n", condition.Status, condition.Condition, condition.Reason)
 						}
 					}
 				}

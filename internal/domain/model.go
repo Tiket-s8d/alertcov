@@ -107,18 +107,29 @@ type Container struct {
 	Name   string `json:"name"`
 }
 
+// PodContext is kept inside the audit. Reports include only labels used by
+// the alert, never a dump of Pod and Node metadata.
+type PodContext struct {
+	UID        string
+	Labels     map[string]string
+	NodeName   string
+	HostIP     string
+	NodeLabels map[string]string
+}
+
 type Workload struct {
-	InitContainers []Container       `json:"init_containers,omitempty"`
-	FailedPods     []string          `json:"failed_pods,omitempty"`
-	DeletingPods   []string          `json:"deleting_pods,omitempty"`
-	Cluster        string            `json:"cluster"`
-	Namespace      string            `json:"namespace"`
-	Kind           string            `json:"kind"`
-	Name           string            `json:"name"`
-	UID            string            `json:"uid"`
-	Labels         map[string]string `json:"labels,omitempty"`
-	Replicas       int32             `json:"replicas"`
-	Containers     []Container       `json:"containers"`
+	Pods           map[string]PodContext `json:"-"`
+	InitContainers []Container           `json:"init_containers,omitempty"`
+	FailedPods     []string              `json:"failed_pods,omitempty"`
+	DeletingPods   []string              `json:"deleting_pods,omitempty"`
+	Cluster        string                `json:"cluster"`
+	Namespace      string                `json:"namespace"`
+	Kind           string                `json:"kind"`
+	Name           string                `json:"name"`
+	UID            string                `json:"uid"`
+	Labels         map[string]string     `json:"labels,omitempty"`
+	Replicas       int32                 `json:"replicas"`
+	Containers     []Container           `json:"containers"`
 }
 
 func (c Container) String() string {
@@ -170,7 +181,15 @@ type Candidate struct {
 
 type TargetFinding struct {
 	Container
-	Scope Status `json:"scope"`
+	Scope      Status             `json:"scope"`
+	Node       string             `json:"node,omitempty"`
+	Conditions []ConditionFinding `json:"conditions,omitempty"`
+}
+
+type ConditionFinding struct {
+	Status    Status `json:"status"`
+	Condition string `json:"condition"`
+	Reason    string `json:"reason"`
 }
 
 type Scenario struct {

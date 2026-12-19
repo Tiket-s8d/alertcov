@@ -17,6 +17,16 @@ import (
 	"alertcov/internal/domain"
 )
 
+func testKubeconfig(t *testing.T, url string) string {
+	t.Helper()
+	kubeconfig := filepath.Join(t.TempDir(), "config")
+	config := fmt.Sprintf("apiVersion: v1\nkind: Config\nclusters:\n- name: fake\n  cluster:\n    server: %s\ncontexts:\n- name: fake\n  context:\n    cluster: fake\n    user: fake\ncurrent-context: fake\nusers:\n- name: fake\n  user: {}\n", url)
+	if err := os.WriteFile(kubeconfig, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return kubeconfig
+}
+
 func TestAuditEndToEnd(t *testing.T) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	var metricsQueried atomic.Bool
@@ -91,11 +101,7 @@ func TestAuditEndToEnd(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	kubeconfig := filepath.Join(t.TempDir(), "config")
-	config := fmt.Sprintf("apiVersion: v1\nkind: Config\nclusters:\n- name: fake\n  cluster:\n    server: %s\ncontexts:\n- name: fake\n  context:\n    cluster: fake\n    user: fake\ncurrent-context: fake\nusers:\n- name: fake\n  user: {}\n", server.URL)
-	if err := os.WriteFile(kubeconfig, []byte(config), 0600); err != nil {
-		t.Fatal(err)
-	}
+	kubeconfig := testKubeconfig(t, server.URL)
 	var stdout, stderr bytes.Buffer
 	args := []string{"audit", "--kubeconfig", kubeconfig, "--namespace", "production", "--vmalert", server.URL, "--vm", server.URL, "--format", "json", "--rules", "../../rules", "--profile", "../../profiles/kubernetes-deployment.yaml"}
 	if err := run(context.Background(), args, &stdout, &stderr); err != nil {

@@ -13,11 +13,6 @@ import (
 	"github.com/VictoriaMetrics/metricsql"
 )
 
-type podLabelGate struct {
-	selector       *metricsql.MetricExpr
-	matchNamespace bool
-}
-
 func analyzeLabelAnd(b *metricsql.BinaryOpExpr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool, requireCondition bool) (semanticAnalysis, error) {
 	if err := vectorMatchingConflict(b); err != nil {
 		return semanticAnalysis{}, err
@@ -48,28 +43,23 @@ func analyzeLabelAnd(b *metricsql.BinaryOpExpr, semantic domain.SemanticSpec, re
 	// Keep the batched query for the common kube-state-metrics filter.
 	if gate.metric == "kube_pod_labels" && gate.requireOne && slices.Contains(keys, "pod") &&
 		(len(keys) == 1 || len(keys) == 2 && slices.Contains(keys, "namespace")) {
-		result.podLabelGates = append(result.podLabelGates, podLabelGate{selector: gate.selector, matchNamespace: slices.Contains(keys, "namespace")})
+		result.podLabelGates = append(result.podLabelGates, gate)
 	} else {
 		result.labelGates = append(result.labelGates, gate)
 	}
 	return result, nil
 }
 
-func (e Engine) applyPodLabelGate(ctx context.Context, w domain.Workload, gate podLabelGate, result []domain.Status) string {
+func (e Engine) applyPodLabelGate(ctx context.Context, w domain.Workload, gate labelGate, result []scopeResult) {
 	var pods []string
 	for i, c := range w.Containers {
-		if result[i] != domain.Fail {
+		if result[i].status != domain.Fail {
 			pods = append(pods, c.Pod)
 		}
 	}
-	if len(pods) == 0 {
-		return "pod-label matching: no eligible pods"
-	}
 	sort.Strings(pods)
 	pods = slices.Compact(pods)
-	matching := make(map[string]domain.Status, len(pods))
-	counts := map[domain.Status]int{}
-	var queryErr error
+	matching := make(map[string]scopeResult, len(pods))
 	for len(pods) > 0 {
 		size := 0
 		var patterns []string
@@ -85,7 +75,7 @@ func (e Engine) applyPodLabelGate(ctx context.Context, w domain.Workload, gate p
 		batch := pods[:len(patterns)]
 		pods = pods[len(patterns):]
 		query := "kube_pod_labels{pod=~" + strconv.Quote(pattern)
-		if gate.matchNamespace {
+		if slices.Contains(gate.keys, "namespace") {
 			query += ",namespace=" + strconv.Quote(w.Namespace)
 		}
 		query += "} == 1"
@@ -96,63 +86,18 @@ func (e Engine) applyPodLabelGate(ctx context.Context, w domain.Workload, gate p
 		} else {
 			rows, err = e.Metrics.QueryLabels(ctx, query, e.Now)
 		}
-		if err != nil {
-			queryErr = err
-		}
 		for _, pod := range batch {
-			status := domain.Unknown
-			if err == nil {
-				status = e.podLabelStatus(w, pod, gate, rows)
+			if err != nil {
+				matching[pod] = gate.unavailable(w.Pods[pod], "VictoriaMetrics: "+err.Error())
+				continue
 			}
-			matching[pod] = status
-			counts[status]++
+			identity := map[string]string{"namespace": w.Namespace, "pod": pod}
+			matching[pod] = e.matchGateRows(w, gate, identity, rows)
 		}
 	}
 	for i, c := range w.Containers {
-		if result[i] == domain.Fail {
-			continue
-		}
-		switch matching[c.Pod] {
-		case domain.Fail:
-			result[i] = domain.Fail
-		case domain.Unknown:
-			result[i] = domain.Unknown
+		if result[i].status != domain.Fail {
+			result[i].and(matching[c.Pod])
 		}
 	}
-	reason := fmt.Sprintf("pod-label matching %s (%d pods matched, %d excluded, %d unconfirmed)",
-		gate.selector.AppendString(nil), counts[domain.Pass], counts[domain.Fail], counts[domain.Unknown])
-	if queryErr != nil {
-		reason += "; " + queryErr.Error()
-	}
-	return reason
-}
-
-func (e Engine) podLabelStatus(w domain.Workload, pod string, gate podLabelGate, rows []map[string]string) domain.Status {
-	seenIdentity := false
-	ambiguous := false
-	for _, row := range rows {
-		if row["pod"] != pod || (gate.matchNamespace && row["namespace"] != w.Namespace) {
-			continue
-		}
-		if row["__name__"] != "kube_pod_labels" {
-			continue
-		}
-		sameIdentity := row["namespace"] == w.Namespace && (e.ClusterLabel == "" || row[e.ClusterLabel] == w.Cluster)
-		if sameIdentity {
-			seenIdentity = true
-		}
-		match := evalSelector(gate.selector, row, true)
-		if match == domain.Pass {
-			if sameIdentity {
-				return domain.Pass
-			}
-			ambiguous = true
-		} else if match == domain.Unknown {
-			ambiguous = true
-		}
-	}
-	if seenIdentity && !ambiguous {
-		return domain.Fail
-	}
-	return domain.Unknown
 }

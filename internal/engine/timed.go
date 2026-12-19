@@ -13,7 +13,7 @@ import (
 // A lifetime restart count or a bare Unix timestamp cannot establish coverage.
 func analyzeTimedMetric(operand metricsql.Expr, condition domain.Condition, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
 	if condition != semantic.Condition {
-		return semanticAnalysis{}, fmt.Errorf("expected %s %g for %s", semantic.Condition.Operator, semantic.Condition.Value, semantic.Mode)
+		return semanticAnalysis{}, fmt.Errorf("comparison %s %g does not match %s %g for %s", condition.Operator, condition.Value, semantic.Condition.Operator, semantic.Condition.Value, semantic.Mode)
 	}
 	if semantic.Mode != "terminating" {
 		// Follow aggregations and recording rules down to the operation on
@@ -29,13 +29,13 @@ func analyzeTimedMetric(operand metricsql.Expr, condition domain.Condition, sema
 
 func traceCounter(fn *metricsql.FuncExpr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
 	if fn.Name != semantic.Mode || len(fn.Args) != 1 {
-		return semanticAnalysis{}, fmt.Errorf("expected %s over %s", semantic.Mode, semantic.Window)
+		return semanticAnalysis{}, fmt.Errorf("found %s, expected %s over %s", fn.Name, semantic.Mode, semantic.Window)
 	}
 	rollup, ok := fn.Args[0].(*metricsql.RollupExpr)
 	window, err := time.ParseDuration(semantic.Window)
 	if !ok || err != nil || window <= 0 || rollup.Window == nil || rollup.Window.Duration(0) != window.Milliseconds() ||
 		rollup.Offset != nil || rollup.At != nil || rollup.ForSubquery() {
-		return semanticAnalysis{}, fmt.Errorf("expected a fixed %s window of %s", semantic.Mode, semantic.Window)
+		return semanticAnalysis{}, fmt.Errorf("%s: expected a fixed %s window of %s without offset, @ or subquery", fn.AppendString(nil), semantic.Mode, semantic.Window)
 	}
 	source, ok := rollup.Expr.(*metricsql.MetricExpr)
 	if !ok || !isDirectSource(source, semantic.Metric) {

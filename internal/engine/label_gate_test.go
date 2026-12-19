@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +18,55 @@ func (r gateReader) QueryLabels(_ context.Context, query string, _ time.Time) ([
 		return nil, fmt.Errorf("unexpected query: %s", query)
 	}
 	return rows, nil
+}
+
+func TestNodeAndPodEvidence(t *testing.T) {
+	now := time.Now()
+	w := domain.Workload{Namespace: "prod", Replicas: 1, Containers: []domain.Container{{Pod: "api", Name: "app"}},
+		Pods: map[string]domain.PodContext{"api": {
+			UID: "uid-a", NodeName: "worker-1",
+			Labels:     map[string]string{"example.org/team-name": "red"},
+			NodeLabels: map[string]string{"owner": "red", "ops.io/team": "red"},
+		}},
+	}
+	r := domain.Rule{ID: "kubernetes.crashloop"}
+	const source = `kube_pod_container_status_waiting_reason{namespace="prod",reason="CrashLoopBackOff"}`
+	const node = ` and on(instance) node_labels{owner="blue"}`
+	const pod = ` and on(pod) kube_pod_labels{label_example_org_team_name="blue"} == 1`
+	for _, tt := range []struct {
+		name, gate, instance, right string
+		want                        domain.Status
+		message                     string
+	}{
+		{"node conflict", node, "a", "blue", domain.Unknown, `Kubernetes Node owner="red"`},
+		{"owner excluded", node, "a", "red", domain.Fail, `actual="red"`},
+		{"missing owner series", node, "a", "", domain.Unknown, `no matching series for instance="a"`},
+		{"missing instance", node, "", "blue", domain.Unknown, `source series missing join key "instance"`},
+		{"node name", ` and on(node) kube_node_labels{label_ops_io_team="blue"} == 1`, "a", "blue", domain.Unknown, `Kubernetes Node ops.io/team="red"`},
+		{"pod conflict", pod, "a", "blue", domain.Unknown, `Kubernetes Pod example.org/team-name="red"`},
+		{"pod excluded", pod, "a", "red", domain.Fail, `actual="red"`},
+		{"missing pod series", pod, "a", "", domain.Unknown, "metric unconfirmed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := gateReader{
+				source:                             {{"__name__": metric, "namespace": "prod", "pod": "api", "container": "app", "reason": "CrashLoopBackOff", "node": "worker-1", "instance": tt.instance}},
+				`node_labels{instance="a"}`:        nil,
+				`kube_pod_labels{pod=~"api"} == 1`: nil,
+			}
+			if tt.right != "" {
+				reader[`node_labels{instance="a"}`] = []map[string]string{{"__name__": "node_labels", "instance": "a", "owner": tt.right}}
+				reader[`kube_node_labels{node="worker-1"} == 1`] = []map[string]string{{"__name__": "kube_node_labels", "node": "worker-1", "label_ops_io_team": tt.right}}
+				reader[`kube_pod_labels{pod=~"api"} == 1`] = []map[string]string{{"__name__": "kube_pod_labels", "pod": "api", "namespace": "prod", "label_example_org_team_name": tt.right}}
+			}
+			e := Engine{Now: now, Metrics: reader}
+			a := domain.Alert{Name: "custom", Query: metric + `{reason="CrashLoopBackOff"} > 0` + tt.gate, Health: "ok", LastEvaluation: now, Interval: time.Minute}
+			got := e.Evaluate(t.Context(), w, r, MatchAlerts(r, []domain.Alert{a}))
+			target := got.Candidates[0].Targets[0]
+			if got.Status != tt.want || target.Node != "worker-1" || !strings.Contains(fmt.Sprint(target.Conditions), tt.message) {
+				t.Fatalf("want %s with %q, got %s %+v", tt.want, tt.message, got.Status, target.Conditions)
+			}
+		})
+	}
 }
 
 func TestLabelGates(t *testing.T) {

@@ -14,7 +14,12 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 )
 
-func Workloads(ctx context.Context, kubeconfig, namespace, cluster, labelSelector string) ([]domain.Workload, error) {
+type KubernetesSnapshot struct {
+	Workloads []domain.Workload
+	NodeError error
+}
+
+func LoadKubernetes(ctx context.Context, kubeconfig, namespace, cluster, labelSelector string) (*KubernetesSnapshot, error) {
 	loading := clientcmd.NewDefaultClientConfigLoadingRules()
 	loading.ExplicitPath = kubeconfig
 	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loading, &clientcmd.ConfigOverrides{}).ClientConfig()
@@ -59,9 +64,11 @@ func Workloads(ctx context.Context, kubeconfig, namespace, cluster, labelSelecto
 		result = append(result, domain.Workload{
 			Cluster: cluster, Namespace: d.Namespace, Kind: "Deployment", Name: d.Name,
 			UID: string(d.UID), Labels: d.Labels, Replicas: replicas,
+			Pods:       make(map[string]domain.PodContext),
 			Containers: []domain.Container{},
 		})
 	}
+	assigned := false
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		owner := metav1.GetControllerOf(pod)
@@ -73,6 +80,11 @@ func Workloads(ctx context.Context, kubeconfig, namespace, cluster, labelSelecto
 			continue
 		}
 		w := &result[deployment]
+		w.Pods[pod.Name] = domain.PodContext{
+			UID: string(pod.UID), Labels: pod.Labels,
+			NodeName: pod.Spec.NodeName, HostIP: pod.Status.HostIP,
+		}
+		assigned = assigned || pod.Spec.NodeName != ""
 		if pod.DeletionTimestamp != nil {
 			w.DeletingPods = append(w.DeletingPods, pod.Name)
 		}
@@ -108,5 +120,28 @@ func Workloads(ctx context.Context, kubeconfig, namespace, cluster, labelSelecto
 		}
 		return result[i].Name < result[j].Name
 	})
-	return result, nil
+	snapshot := &KubernetesSnapshot{Workloads: result}
+	if assigned {
+		snapshot.NodeError = attachNodeLabels(ctx, c.Nodes(), result)
+	}
+	return snapshot, nil
+}
+
+func attachNodeLabels(ctx context.Context, client core.NodeInterface, workloads []domain.Workload) error {
+	nodes, err := client.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	labels := make(map[string]map[string]string, len(nodes.Items))
+	for i := range nodes.Items {
+		node := &nodes.Items[i]
+		labels[node.Name] = node.Labels
+	}
+	for _, w := range workloads {
+		for name, pod := range w.Pods {
+			pod.NodeLabels = labels[pod.NodeName]
+			w.Pods[name] = pod
+		}
+	}
+	return nil
 }
