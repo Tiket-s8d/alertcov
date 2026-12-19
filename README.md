@@ -192,17 +192,24 @@ sum by (namespace, pod) (kube_pod_container_status_waiting_reason{reason="CrashL
 
 ### Диагностика меток Pod и Node
 
-Флаг `--details` показывает условия по каждому Pod и контейнеру. Например, для `and on(instance) node_labels{owner="team"}` при неверном владельце вывод выглядит так.
+Флаг `--details` показывает условия по каждому Pod и контейнеру. Значение `owner` для сверки берётся из `metadata.labels.owner` конкретного Pod. Если kube-state-metrics экспортирует эту метку как `label_owner`, фильтр по владельцу Pod можно записать так.
+
+```promql
+increase(container_oom_events_total{container!="",container!="POD"}[5m]) > 0
+and on(namespace,pod) kube_pod_labels{label_owner="team"} == 1
+```
+
+Для `and on(instance) node_labels{owner="team"}` соединение выполняется по `instance`. Несколько Pod на одной ноде могут иметь общий `instance` и разных владельцев. Если фильтр проходит в VictoriaMetrics, но значение `owner` расходится с меткой Pod, аудитор показывает UNKNOWN. Пример отчёта при несовпадении с фильтром в самой метрике
 
 ```text
 FAIL api-b/app node=worker-b
   PASS and on(instance) node_labels — instance="10.0.0.2:10250", Pod hostIP="10.0.0.2"
-  FAIL node_labels{owner="team"} — actual="other", Kubernetes Node owner="other"
+  FAIL node_labels{owner="team"} — actual="other", Kubernetes Pod owner="other"
 ```
 
 В JSON эти данные находятся в `scenarios[].candidates[].targets[].node` и `conditions`. В отчёт попадают только проверяемые метки Pod и Node. Если все правила исключены статическими селекторами, аудитор показывает пример исключающего условия.
 
-Аудитор определяет ноду по `spec.nodeName` и сверяет значения из VictoriaMetrics с метками соответствующего объекта Kubernetes. В `kube_pod_labels` и `kube_node_labels` метка `example.org/team-name` сопоставляется с `label_example_org_team_name`. Для `pod_labels` и `node_labels` также поддерживаются исходные имена меток, например `owner`. При неоднозначном преобразовании имени аудитор использует данные метрики.
+Аудитор определяет ноду по `spec.nodeName` и сверяет значения из VictoriaMetrics с метками соответствующего объекта Kubernetes. В `kube_pod_labels` и `kube_node_labels` метка `example.org/team-name` сопоставляется с `label_example_org_team_name`. Для `pod_labels` и `node_labels` также поддерживаются исходные имена меток. При неоднозначном преобразовании имени аудитор использует данные метрики.
 
 `FAIL` означает, что доступные серии исключают цель. Если метрика проходит фильтр, но значение противоречит известной метке Kubernetes, результат `UNKNOWN`. Отсутствие серии или ключа соединения также даёт `UNKNOWN`. Для `on(instance)` аудитор проверяет реальное значение `instance` с обеих сторон и показывает `hostIP` для диагностики.
 

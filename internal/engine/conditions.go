@@ -44,9 +44,15 @@ func unknown(condition, reason string) scopeResult {
 
 var labelPunctuation = regexp.MustCompile(`[^a-zA-Z0-9_]`)
 
-// Only compare a Kubernetes label on the metric that exports it. Do not
-// supply missing PromQL labels from a different object or a different series.
+// Kubernetes metadata is independent evidence. Never use it to fill in an
+// absent label on a PromQL series or to change a join key.
 func objectLabel(pod domain.PodContext, metric, key string) (string, string, bool) {
+	// The raw owner label identifies the workload's Pod, including when
+	// the alert checks an exported owner via node_labels on(instance).
+	if key == "owner" {
+		value, ok := pod.Labels[key]
+		return "Pod owner", value, ok
+	}
 	var labels map[string]string
 	var kind string
 	switch metric {

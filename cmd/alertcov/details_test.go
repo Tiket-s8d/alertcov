@@ -26,8 +26,8 @@ func TestDetailsPodAndNode(t *testing.T) {
 			fmt.Fprint(w, `{"apiVersion":"apps/v1","kind":"ReplicaSetList","items":[{"metadata":{"uid":"r","ownerReferences":[{"kind":"Deployment","uid":"d","controller":true}]}}]}`)
 		case "/api/v1/namespaces/prod/pods":
 			fmt.Fprint(w, `{"apiVersion":"v1","kind":"PodList","items":[
-				{"metadata":{"name":"api-a","labels":{"example.io/team-name":"pay","other":"hidden-pod-label"},"ownerReferences":[{"kind":"ReplicaSet","uid":"r","controller":true}]},"spec":{"nodeName":"worker-a","containers":[{"name":"app"}]},"status":{"hostIP":"10.0.0.1"}},
-				{"metadata":{"name":"api-b","labels":{"example.io/team-name":"shop"},"ownerReferences":[{"kind":"ReplicaSet","uid":"r","controller":true}]},"spec":{"nodeName":"worker-b","containers":[{"name":"app"}]},"status":{"hostIP":"10.0.0.2"}}
+				{"metadata":{"name":"api-a","labels":{"owner":"team","example.io/team-name":"pay","other":"hidden-pod-label"},"ownerReferences":[{"kind":"ReplicaSet","uid":"r","controller":true}]},"spec":{"nodeName":"worker-a","containers":[{"name":"app"}]},"status":{"hostIP":"10.0.0.1"}},
+				{"metadata":{"name":"api-b","labels":{"owner":"other","example.io/team-name":"shop"},"ownerReferences":[{"kind":"ReplicaSet","uid":"r","controller":true}]},"spec":{"nodeName":"worker-b","containers":[{"name":"app"}]},"status":{"hostIP":"10.0.0.2"}}
 			]}`)
 		case "/api/v1/nodes":
 			calls.Add(1)
@@ -37,8 +37,8 @@ func TestDetailsPodAndNode(t *testing.T) {
 				return
 			}
 			fmt.Fprint(w, `{"apiVersion":"v1","kind":"NodeList","items":[
-				{"metadata":{"name":"worker-b","labels":{"owner":"other","secret":"hidden-node-label"}}},
-				{"metadata":{"name":"worker-a","labels":{"owner":"team"}}}
+				{"metadata":{"name":"worker-b","labels":{"secret":"hidden-node-label"}}},
+				{"metadata":{"name":"worker-a","labels":{"owner":"unrelated-node-owner"}}}
 			]}`)
 		case "/api/v1/rules":
 			pod := `kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"} > 0 and on(namespace,pod) kube_pod_labels{label_example_io_team_name=~"pay|bank"} == 1`
@@ -78,7 +78,8 @@ func TestDetailsPodAndNode(t *testing.T) {
 	}
 	for _, want := range []string{
 		"PASS api-a/app node=worker-a", "FAIL api-b/app node=worker-b",
-		`FAIL node_labels{owner="team"} — actual="other", Kubernetes Node owner="other"`,
+		`PASS node_labels{owner="team"} — actual="team", Kubernetes Pod owner="team"`,
+		`FAIL node_labels{owner="team"} — actual="other", Kubernetes Pod owner="other"`,
 		`FAIL kube_pod_labels{label_example_io_team_name=~"pay|bank"} — actual="shop", Kubernetes Pod example.io/team-name="shop"`,
 		`instance="10.0.0.2:10250", Pod hostIP="10.0.0.2"`,
 	} {
@@ -95,7 +96,7 @@ func TestDetailsPodAndNode(t *testing.T) {
 	if err := run(t.Context(), args, &out, &stderr); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stderr.String(), "list nodes") || !strings.Contains(out.String(), `FAIL node_labels{owner="team"} — actual="other"`) || strings.Contains(out.String(), "Kubernetes Node owner") {
+	if !strings.Contains(stderr.String(), "list nodes") || !strings.Contains(out.String(), `FAIL node_labels{owner="team"} — actual="other", Kubernetes Pod owner="other"`) || strings.Contains(out.String(), "Kubernetes Node owner") {
 		t.Fatalf("unexpected fallback: %s %s", stderr.String(), out.String())
 	}
 }

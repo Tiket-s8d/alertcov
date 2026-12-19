@@ -25,8 +25,8 @@ func TestNodeAndPodEvidence(t *testing.T) {
 	w := domain.Workload{Namespace: "prod", Replicas: 1, Containers: []domain.Container{{Pod: "api", Name: "app"}},
 		Pods: map[string]domain.PodContext{"api": {
 			UID: "uid-a", NodeName: "worker-1",
-			Labels:     map[string]string{"example.org/team-name": "red"},
-			NodeLabels: map[string]string{"owner": "red", "ops.io/team": "red"},
+			Labels:     map[string]string{"owner": "red", "example.org/team-name": "red"},
+			NodeLabels: map[string]string{"owner": "blue", "ops.io/team": "red"},
 		}},
 	}
 	r := domain.Rule{ID: "kubernetes.crashloop"}
@@ -38,7 +38,7 @@ func TestNodeAndPodEvidence(t *testing.T) {
 		want                        domain.Status
 		message                     string
 	}{
-		{"node conflict", node, "a", "blue", domain.Unknown, `Kubernetes Node owner="red"`},
+		{"instance owner conflicts with Pod", node, "a", "blue", domain.Unknown, `Kubernetes Pod owner="red"`},
 		{"owner excluded", node, "a", "red", domain.Fail, `actual="red"`},
 		{"missing owner series", node, "a", "", domain.Unknown, `no matching series for instance="a"`},
 		{"missing instance", node, "", "blue", domain.Unknown, `source series missing join key "instance"`},
@@ -66,6 +66,37 @@ func TestNodeAndPodEvidence(t *testing.T) {
 				t.Fatalf("want %s with %q, got %s %+v", tt.want, tt.message, got.Status, target.Conditions)
 			}
 		})
+	}
+}
+
+func TestPodOwnersOnSharedNode(t *testing.T) {
+	const source = `container_oom_events_total{namespace="prod"}`
+	const left = `increase(container_oom_events_total[5m]) > 0`
+	now := time.Now()
+	w := domain.Workload{Namespace: "prod", Replicas: 2, Pods: map[string]domain.PodContext{}}
+	rows := gateReader{`node_labels{instance="shared"}`: {{"__name__": "node_labels", "instance": "shared", "owner": "pay"}}}
+	const podQuery = `kube_pod_labels{pod=~"api-a|api-b",namespace="prod"} == 1`
+	for _, item := range []struct{ pod, owner string }{{"api-a", "pay"}, {"api-b", "shop"}} {
+		w.Containers = append(w.Containers, domain.Container{Pod: item.pod, Name: "app"})
+		w.Pods[item.pod] = domain.PodContext{NodeName: "worker", Labels: map[string]string{"owner": item.owner}, NodeLabels: map[string]string{"owner": "pay"}}
+		rows[source] = append(rows[source], map[string]string{"__name__": "container_oom_events_total", "namespace": "prod", "pod": item.pod, "container": "app", "instance": "shared"})
+		rows[podQuery] = append(rows[podQuery], map[string]string{"__name__": "kube_pod_labels", "namespace": "prod", "pod": item.pod, "label_owner": item.owner})
+	}
+	e := Engine{Now: now, Metrics: rows}
+	r := domain.Rule{ID: "kubernetes.oomkilled", Semantic: &domain.SemanticSpec{Metric: "container_oom_events_total", Mode: "increase", Window: "5m", Condition: domain.Condition{Operator: ">"}}}
+	for _, tc := range []struct {
+		gate string
+		want domain.Status
+	}{
+		{` and on(namespace,pod) kube_pod_labels{label_owner="pay"} == 1`, domain.Fail},
+		{` and on(instance) node_labels{owner="pay"}`, domain.Unknown},
+	} {
+		a := domain.Alert{Name: "OOM", Query: left + tc.gate, Health: "ok", LastEvaluation: now, Interval: time.Minute}
+		s := e.Evaluate(t.Context(), w, r, MatchAlerts(r, []domain.Alert{a}))
+		targets := s.Candidates[0].Targets
+		if s.Status != tc.want || len(targets) != 2 || targets[0].Scope != domain.Pass || targets[1].Scope != tc.want || !strings.Contains(fmt.Sprint(targets[1].Conditions), `Kubernetes Pod owner="shop"`) {
+			t.Errorf("%s: got %+v", tc.gate, s)
+		}
 	}
 }
 
