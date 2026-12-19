@@ -42,6 +42,25 @@ func TestFullProfile(t *testing.T) {
 				t.Fatalf("%+v", got)
 			}
 			switch rule.ID {
+			case "kubernetes.oomkilled":
+				for _, tc := range []struct {
+					query  string
+					status domain.Status
+				}{
+					{`increase(container_oom_events_total[5m]) > 0`, domain.Pass},
+					{`sum by(namespace,pod) (increase(container_oom_events_total[15m])) > 0`, domain.Pass},
+					{`increase(container_oom_events_total{namespace="other"}[5m]) > 0`, domain.Fail},
+					{`container_oom_events_total > 0`, domain.Unknown},
+					{`increase(container_oom_events_total[1h]) > 0`, domain.Unknown},
+					{`increase(container_oom_events_total[5m]) > 1`, domain.Unknown},
+				} {
+					alert := alerts[0]
+					alert.Query = tc.query
+					got := e.Evaluate(context.Background(), w, rule, MatchAlerts(rule, []domain.Alert{alert}))
+					if got.Status != tc.status || len(got.Candidates) != 1 {
+						t.Errorf("%s: expected %s, got %+v", tc.query, tc.status, got)
+					}
+				}
 			case "kubernetes.init_container_failed":
 				without := w
 				without.InitContainers = nil

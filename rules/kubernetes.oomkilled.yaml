@@ -10,6 +10,15 @@ semantic:
   condition:
     operator: ">"
     value: 0
+semantic_alternatives:
+  - metric: container_oom_events_total
+    mode: increase
+    window: 5m
+    condition: {operator: ">", value: 0}
+  - metric: container_oom_events_total
+    mode: increase
+    window: 15m
+    condition: {operator: ">", value: 0}
 scope:
   resource: container
 checks:

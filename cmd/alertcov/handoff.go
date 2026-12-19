@@ -173,6 +173,9 @@ func renderHandoff(reports []domain.Report, rules []domain.Rule, profile domain.
 				"expected_condition": fmt.Sprintf("%s %g", sem.Condition.Operator, sem.Condition.Value),
 				"resource":           rule.Scope.Resource,
 			}
+			if len(rule.Variants) > 0 {
+				evidence["any_of"] = rule.SemanticDefinitions()
+			}
 			if sem.Mode != "" {
 				evidence["mode"] = sem.Mode
 			}

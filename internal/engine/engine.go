@@ -51,30 +51,42 @@ type MatchedAlert struct {
 // MatchAlerts parses each rule once before auditing workloads.
 func MatchAlerts(rule domain.Rule, alerts []domain.Alert, recordingRules ...domain.Alert) []MatchedAlert {
 	var matches []MatchedAlert
-	semantic := rule.SemanticDefinition()
+	definitions := rule.SemanticDefinitions()
 	recordings := indexRecordings(recordingRules)
 	for _, alert := range alerts {
 		method := metadataMatch(rule, alert)
 		if method == "" && !rule.MatchesExpression() {
 			continue
 		}
-		match := MatchedAlert{alert: alert, semantic: semantic, method: method, exists: domain.Pass}
+		match := MatchedAlert{alert: alert, semantic: definitions[0], method: method, exists: domain.Pass}
 		if alert.DatasourceType != "" && alert.DatasourceType != "prometheus" {
 			match.analysisErr = fmt.Errorf("unsupported datasource")
 		} else {
 			expr, err := metricsql.Parse(alert.Query)
 			match.analysisErr = err
 			if err == nil {
-				match.analysis, match.analysisErr = analyzeCondition(expr, semantic, recordings, map[string]bool{})
-				if rule.MatchesExpression() {
-					switch {
-					case match.analysisErr == nil && containsSource(match.analysis.selector, semantic, nil, map[string]bool{}):
+				for i, semantic := range definitions {
+					analysis, analysisErr := analyzeCondition(expr, semantic, recordings, map[string]bool{})
+					if i == 0 {
+						match.analysis, match.analysisErr = analysis, analysisErr
+					}
+					if !rule.MatchesExpression() {
+						break
+					}
+					if analysisErr == nil && containsSource(analysis.selector, semantic, nil, map[string]bool{}) {
+						match.semantic, match.analysis, match.analysisErr = semantic, analysis, nil
+						match.exists = domain.Pass
 						match.method = "expression"
 						if len(match.analysis.dependencies) > 0 {
 							match.method = "recording_rule"
 						}
-					case match.method == "" && match.analysisErr != nil && containsSource(expr, semantic, recordings, map[string]bool{}):
-						match.method, match.exists = "expression_hint", domain.Unknown
+						break
+					}
+					if analysisErr != nil && containsSource(expr, semantic, recordings, map[string]bool{}) && match.method != "expression_hint" {
+						match.semantic, match.analysis, match.analysisErr = semantic, analysis, analysisErr
+						if method == "" {
+							match.method, match.exists = "expression_hint", domain.Unknown
+						}
 					}
 				}
 			}

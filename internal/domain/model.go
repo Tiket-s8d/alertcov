@@ -44,11 +44,12 @@ type SemanticSpec struct {
 }
 
 type Rule struct {
-	ID       string        `yaml:"id"`
-	Name     string        `yaml:"name"`
-	Severity string        `yaml:"severity"`
-	Match    Match         `yaml:"match"`
-	Semantic *SemanticSpec `yaml:"semantic"`
+	ID       string         `yaml:"id"`
+	Name     string         `yaml:"name"`
+	Severity string         `yaml:"severity"`
+	Match    Match          `yaml:"match"`
+	Semantic *SemanticSpec  `yaml:"semantic"`
+	Variants []SemanticSpec `yaml:"semantic_alternatives"`
 	Scope    struct {
 		Resource string `yaml:"resource"`
 		Include  string `yaml:"include"`
@@ -66,6 +67,10 @@ func (r Rule) SemanticDefinition() SemanticSpec {
 		Labels:    map[string]string{"reason": "CrashLoopBackOff"},
 		Condition: Condition{Operator: ">", Value: 0},
 	}
+}
+
+func (r Rule) SemanticDefinitions() []SemanticSpec {
+	return append([]SemanticSpec{r.SemanticDefinition()}, r.Variants...)
 }
 
 func (r Rule) MatchesExpression() bool {

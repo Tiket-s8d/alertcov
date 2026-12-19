@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -83,17 +84,21 @@ func validate(id string, r domain.Rule) error {
 	if len(r.Match.AlertNames) == 0 && len(r.Match.Labels) == 0 && !r.MatchesExpression() {
 		return fmt.Errorf("%s: at least one matcher is required", id)
 	}
-	sem := r.SemanticDefinition()
-	if !regexp.MustCompile("^[a-zA-Z_:][a-zA-Z0-9_:]*$").MatchString(sem.Metric) {
-		return fmt.Errorf("%s: invalid semantic metric", id)
-	}
-	for key := range sem.Labels {
-		if !regexp.MustCompile("^[a-zA-Z_][a-zA-Z0-9_]*$").MatchString(key) || key == "__name__" || key == "namespace" || key == "pod" || key == "container" {
-			return fmt.Errorf("%s: invalid semantic label %q", id, key)
+	for _, sem := range r.SemanticDefinitions() {
+		if !slices.Equal(sem.Alternatives, r.SemanticDefinition().Alternatives) {
+			return fmt.Errorf("%s: semantic alternatives must share the same required reasons", id)
 		}
-	}
-	if err := validateSemantic(sem); err != nil {
-		return fmt.Errorf("%s: %w", id, err)
+		if !regexp.MustCompile("^[a-zA-Z_:][a-zA-Z0-9_:]*$").MatchString(sem.Metric) {
+			return fmt.Errorf("%s: invalid semantic metric", id)
+		}
+		for key := range sem.Labels {
+			if !regexp.MustCompile("^[a-zA-Z_][a-zA-Z0-9_]*$").MatchString(key) || key == "__name__" || key == "namespace" || key == "pod" || key == "container" {
+				return fmt.Errorf("%s: invalid semantic label %q", id, key)
+			}
+		}
+		if err := validateSemantic(sem); err != nil {
+			return fmt.Errorf("%s: %w", id, err)
+		}
 	}
 	for _, name := range r.Match.AlertNames {
 		if strings.TrimSpace(name) == "" {
@@ -152,6 +157,9 @@ func validateSemantic(s domain.SemanticSpec) error {
 			return fmt.Errorf("condition must detect 1 and reject 0")
 		}
 	case "increase", "terminating":
+		if s.Mode == "increase" && c.Operator == ">" && c.Value == 0 {
+			return nil
+		}
 		if (c.Operator != ">" && c.Operator != ">=") || c.Value <= 0 {
 			return fmt.Errorf("expected a positive threshold with > or >=")
 		}

@@ -15,6 +15,17 @@ func analyzeTimedMetric(operand metricsql.Expr, condition domain.Condition, sema
 	if condition != semantic.Condition {
 		return semanticAnalysis{}, fmt.Errorf("expected %s %g for %s", semantic.Condition.Operator, semantic.Condition.Value, semantic.Mode)
 	}
+	if agg, ok := operand.(*metricsql.AggrFuncExpr); ok && semantic.Mode == "increase" {
+		if !supportedAggregation(agg) {
+			return semanticAnalysis{}, fmt.Errorf("unsupported increase aggregation")
+		}
+		result, err := analyzeTimedMetric(agg.Args[0], condition, semantic, recordings, stack)
+		if err != nil {
+			return result, err
+		}
+		result.applyAggregation(agg)
+		return result, nil
+	}
 	var source *metricsql.MetricExpr
 	if semantic.Mode == "terminating" {
 		source = ageSource(operand)

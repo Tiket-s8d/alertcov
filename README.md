@@ -16,7 +16,7 @@ Go CLI для аудита правил vmalert, покрывающих Kubernet
 | Сценарий | Область | Что должно обнаруживать правило |
 | --- | --- | --- |
 | [CrashLoopBackOff](rules/kubernetes.crashloop.yaml) | Контейнер | Ожидание с причиной CrashLoopBackOff |
-| [OOMKilled](rules/kubernetes.oomkilled.yaml) | Контейнер | Последнее завершение из-за нехватки памяти за 15 минут |
+| [OOMKilled](rules/kubernetes.oomkilled.yaml) | Контейнер | Последнее завершение по OOMKilled за 15 минут или рост счётчика OOM за 5 либо 15 минут |
 | [Частые перезапуски](rules/kubernetes.frequent_restarts.yaml) | Контейнер | Как минимум 3 перезапуска за 15 минут |
 | [Загрузка образа](rules/kubernetes.image_pull_failed.yaml) | Контейнер | ErrImagePull и ImagePullBackOff |
 | [Ошибка запуска](rules/kubernetes.container_start_failed.yaml) | Контейнер | CreateContainerConfigError и CreateContainerError |
@@ -127,9 +127,16 @@ checks:
 
 Блок `semantic` задаёт метрику, labels и условие. Режим `binary` по умолчанию проверяет различение значений 0 и 1. В прежних правилах CrashLoopBackOff без блока `semantic` действует исходное определение сценария.
 
+Поле `semantic_alternatives` содержит список дополнительных вариантов в том же формате, что и `semantic`. Для каждого контейнера достаточно одного варианта с успешными Exists, Scope и Health. Все варианты вместе дают один сценарий. Если задан список обязательных `reasons`, он должен совпадать у всех вариантов.
+
+В [правиле OOMKilled](rules/kubernetes.oomkilled.yaml) можно добавить ещё одно окно, скопировав вариант `increase` и изменив `window`. Простое сравнение накопленного счётчика с нулём даёт UNKNOWN, поскольку событие могло произойти давно.
+
 Для режимов `increase`, `recent_oom` и `terminating` нужны прямые селекторы и точное совпадение порогов и окон. Поддерживаемые формы выражений для полного профиля
 
 ```promql
+increase(container_oom_events_total[5m]) > 0
+sum by (namespace, pod) (increase(container_oom_events_total[15m])) > 0
+
 increase(kube_pod_container_status_restarts_total[15m]) >= 3
 
 (kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} > 0)

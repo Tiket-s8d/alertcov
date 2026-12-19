@@ -95,8 +95,10 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 			}
 		}
 		for _, rule := range rules {
-			if _, exists := rule.SemanticDefinition().Labels[*clusterLabel]; exists {
-				return fmt.Errorf("cluster label %q overlaps semantic labels in rule %s", *clusterLabel, rule.ID)
+			for _, sem := range rule.SemanticDefinitions() {
+				if _, exists := sem.Labels[*clusterLabel]; exists {
+					return fmt.Errorf("cluster label %q overlaps semantic labels in rule %s", *clusterLabel, rule.ID)
+				}
 			}
 		}
 	}

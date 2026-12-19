@@ -193,27 +193,35 @@ func comparison(b *metricsql.BinaryOpExpr) (metricsql.Expr, domain.Condition, er
 	return operand, domain.Condition{Operator: operator, Value: num.N}, nil
 }
 
+func supportedAggregation(node *metricsql.AggrFuncExpr) bool {
+	return (node.Name == "max" || node.Name == "sum") && len(node.Args) == 1 && node.Limit == 0 &&
+		node.Modifier.Op == "by" && slices.Contains(node.Modifier.Args, "namespace") && slices.Contains(node.Modifier.Args, "pod")
+}
+
+func (result *semanticAnalysis) applyAggregation(node *metricsql.AggrFuncExpr) {
+	retained := map[string]bool{}
+	for _, label := range node.Modifier.Args {
+		if result.preservedLabels == nil || result.preservedLabels[label] {
+			retained[label] = true
+		}
+	}
+	result.preservedLabels = retained
+	result.mayExceedOne = result.mayExceedOne || node.Name == "sum"
+}
+
 func traceMetric(expr metricsql.Expr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
 	switch node := expr.(type) {
 	case *metricsql.MetricExpr:
 		return traceSelector(node, semantic, recordings, stack)
 	case *metricsql.AggrFuncExpr:
-		if (node.Name != "max" && node.Name != "sum") || len(node.Args) != 1 || node.Limit != 0 ||
-			node.Modifier.Op != "by" || !slices.Contains(node.Modifier.Args, "namespace") || !slices.Contains(node.Modifier.Args, "pod") {
+		if !supportedAggregation(node) {
 			return semanticAnalysis{}, fmt.Errorf("unsupported aggregation")
 		}
 		result, err := traceMetric(node.Args[0], semantic, recordings, stack)
 		if err != nil {
 			return result, err
 		}
-		retained := map[string]bool{}
-		for _, label := range node.Modifier.Args {
-			if result.preservedLabels == nil || result.preservedLabels[label] {
-				retained[label] = true
-			}
-		}
-		result.preservedLabels = retained
-		result.mayExceedOne = result.mayExceedOne || node.Name == "sum"
+		result.applyAggregation(node)
 		return result, nil
 	case *metricsql.FuncExpr:
 		if node.Name != "max_over_time" || len(node.Args) != 1 {
