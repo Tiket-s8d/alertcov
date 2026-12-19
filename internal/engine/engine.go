@@ -40,12 +40,13 @@ func metadataMatch(rule domain.Rule, alert domain.Alert) string {
 }
 
 type MatchedAlert struct {
-	alert       domain.Alert
-	semantic    domain.SemanticSpec
-	analysis    semanticAnalysis
-	analysisErr error
-	method      string
-	exists      domain.Status
+	alert        domain.Alert
+	semantic     domain.SemanticSpec
+	analysis     semanticAnalysis
+	analysisErr  error
+	hintSelector *metricsql.MetricExpr
+	method       string
+	exists       domain.Status
 }
 
 // MatchAlerts parses each rule once before auditing workloads.
@@ -89,6 +90,9 @@ func MatchAlerts(rule domain.Rule, alerts []domain.Alert, recordingRules ...doma
 						}
 					}
 				}
+				if match.analysisErr != nil && match.method != "" {
+					match.hintSelector = directHintSelector(expr, match.semantic, recordings)
+				}
 			}
 		}
 		if match.method != "" {
@@ -96,6 +100,31 @@ func MatchAlerts(rule domain.Rule, alerts []domain.Alert, recordingRules ...doma
 		}
 	}
 	return matches
+}
+
+// For unsupported conditions only use direct source selectors to rule out
+// targets. A recording rule could introduce a different source.
+func directHintSelector(expr metricsql.Expr, sem domain.SemanticSpec, recordings recordingIndex) *metricsql.MetricExpr {
+	selector := &metricsql.MetricExpr{}
+	indirect := false
+	metricsql.VisitAll(expr, func(node metricsql.Expr) {
+		m, ok := node.(*metricsql.MetricExpr)
+		if !ok {
+			return
+		}
+		for _, group := range m.LabelFilterss {
+			name := exactMetricName(group)
+			if name != sem.Metric || len(recordings[name]) > 0 {
+				indirect = true
+			} else if possibleSource(group, sem) {
+				selector.LabelFilterss = append(selector.LabelFilterss, group)
+			}
+		}
+	})
+	if indirect || len(selector.LabelFilterss) == 0 {
+		return nil
+	}
+	return selector
 }
 
 func health(a domain.Alert, now time.Time) domain.Check {
@@ -157,8 +186,43 @@ func evalSelector(m *metricsql.MetricExpr, labels map[string]string, complete bo
 	return best
 }
 
-func (e Engine) scope(ctx context.Context, w domain.Workload, a MatchedAlert) ([]domain.Status, string) {
-	result, reason := e.sourceScope(ctx, w, a)
+func staticScope(a MatchedAlert, labels map[string]string) domain.Status {
+	if a.analysisErr != nil {
+		if a.hintSelector != nil && evalSelector(a.hintSelector, labels, false) == domain.Fail {
+			return domain.Fail
+		}
+		return domain.Unknown
+	}
+	status := evalSelector(a.analysis.selector, labels, false)
+	if status == domain.Fail {
+		return status
+	}
+	for _, gate := range a.analysis.labelGates {
+		// Only labels listed in on(...) must agree across both sides.
+		right := map[string]string{"__name__": gate.metric}
+		for _, key := range gate.keys {
+			if value := labels[key]; value != "" {
+				right[key] = value
+			}
+		}
+		if evalSelector(gate.selector, right, false) == domain.Fail {
+			return domain.Fail
+		}
+	}
+	for _, gate := range a.analysis.podLabelGates {
+		right := map[string]string{"__name__": "kube_pod_labels", "pod": labels["pod"]}
+		if gate.matchNamespace {
+			right["namespace"] = labels["namespace"]
+		}
+		if evalSelector(gate.selector, right, false) == domain.Fail {
+			return domain.Fail
+		}
+	}
+	return status
+}
+
+func (e Engine) scope(ctx context.Context, w domain.Workload, a MatchedAlert, result []domain.Status) ([]domain.Status, string) {
+	result, reason := e.sourceScope(ctx, w, a, result)
 	for _, gate := range a.analysis.labelGates {
 		reason += fmt.Sprintf("; and on(%s) %s", strings.Join(gate.keys, ","), gate.selector.AppendString(nil))
 	}
@@ -170,11 +234,7 @@ func (e Engine) scope(ctx context.Context, w domain.Workload, a MatchedAlert) ([
 	return result, reason
 }
 
-func (e Engine) sourceScope(ctx context.Context, w domain.Workload, a MatchedAlert) ([]domain.Status, string) {
-	result := make([]domain.Status, len(w.Containers))
-	for i := range result {
-		result[i] = domain.Unknown
-	}
+func (e Engine) sourceScope(ctx context.Context, w domain.Workload, a MatchedAlert, result []domain.Status) ([]domain.Status, string) {
 	if a.analysisErr != nil {
 		var conflict *vectorMatchingError
 		if errors.As(a.analysisErr, &conflict) {
@@ -190,11 +250,13 @@ func (e Engine) sourceScope(ctx context.Context, w domain.Workload, a MatchedAle
 	needsSource := make([]bool, len(result))
 	needsMetrics := false
 	for i, c := range w.Containers {
-		labels := e.labels(w, c, a.semantic)
-		result[i] = evalSelector(m, labels, false)
 		if result[i] == domain.Fail {
 			continue
 		}
+		if result[i] == domain.Pass && len(gates) == 0 {
+			continue
+		}
+		labels := e.labels(w, c, a.semantic)
 		if result[i] == domain.Unknown || slices.ContainsFunc(gates, func(g labelGate) bool { return !g.hasKeys(labels) }) {
 			result[i] = domain.Unknown
 			needsSource[i], needsMetrics = true, true
@@ -323,7 +385,16 @@ func (e Engine) Evaluate(ctx context.Context, w domain.Workload, r domain.Rule, 
 		combined[i] = domain.Fail
 	}
 	for _, a := range alerts {
-		perContainer, reason := e.scope(ctx, w, a)
+		initial := make([]domain.Status, len(w.Containers))
+		eligible := false
+		for i, target := range w.Containers {
+			initial[i] = staticScope(a, e.labels(w, target, a.semantic))
+			eligible = eligible || initial[i] != domain.Fail
+		}
+		if !eligible {
+			continue
+		}
+		perContainer, reason := e.scope(ctx, w, a, initial)
 		h := health(a.alert, e.Now)
 		resolvedSelector := ""
 		if a.analysisErr == nil && a.analysis.selector != nil {
@@ -361,6 +432,9 @@ func (e Engine) Evaluate(ctx context.Context, w domain.Workload, r domain.Rule, 
 	}
 	if len(s.Candidates) == 0 {
 		s.Status, s.Reason = domain.Fail, "no matching loaded alert"
+		if len(alerts) > 0 {
+			s.Reason = "all matching alerts exclude this workload"
+		}
 		missing := domain.Candidate{Checks: []domain.Check{{Type: domain.Exists, Status: domain.Fail, Reason: s.Reason}, {Type: domain.Scope, Status: domain.Unknown, Reason: "no candidate"}, {Type: domain.Health, Status: domain.Unknown, Reason: "no candidate"}}}
 		for _, target := range w.Containers {
 			missing.Targets = append(missing.Targets, domain.TargetFinding{Container: target, Scope: domain.Unknown})

@@ -48,6 +48,48 @@ func TestCrashloopCoverage(t *testing.T) {
 	}
 }
 
+func TestCandidateFilteringByWorkload(t *testing.T) {
+	reader := &podLabelReader{}
+	e := Engine{Now: time.Now(), Metrics: reader, ClusterLabel: "cluster"}
+	r := domain.Rule{ID: "kubernetes.oomkilled", Semantic: &domain.SemanticSpec{
+		Metric: "container_oom_events_total", Mode: "increase", Window: "5m", Condition: domain.Condition{Operator: ">"},
+	}}
+	w := domain.Workload{Cluster: "east", Namespace: "prod", Replicas: 1, Containers: []domain.Container{{Pod: "api", Name: "app"}, {Pod: "api", Name: "proxy"}}}
+	alert := func(name, filters string) domain.Alert {
+		return domain.Alert{Name: name, Query: "increase(container_oom_events_total{" + filters + "}[5m]) > 0", Health: "ok", LastEvaluation: e.Now, Interval: time.Minute}
+	}
+	foreign := alert("stage", `namespace="stage"`)
+	foreign.Query += ` and on(instance) node_labels{owner="team"}`
+	gate := alert("foreign gate", "")
+	gate.Query += ` and on(namespace) kube_namespace_labels{namespace="stage"}`
+	unsupported := alert("other window", `namespace="stage"`)
+	unsupported.Query = `increase(container_oom_events_total{namespace="stage"}[1h]) > 0`
+	excluded := []domain.Alert{
+		foreign, gate, unsupported,
+		alert("regex", `namespace=~"stage|dev"`),
+		alert("negative", `namespace!="prod"`),
+		alert("negative regex", `namespace!~"prod.*"`),
+		alert("cluster", `cluster="west"`),
+		alert("pod", `pod="other"`),
+		alert("container", `container="other"`),
+	}
+	got := e.Evaluate(t.Context(), w, r, MatchAlerts(r, excluded))
+	if got.Status != domain.Fail || len(got.Candidates) != 1 || got.Candidates[0].Alert != "" || got.Candidates[0].Checks[0].Status != domain.Fail || reader.query != "" {
+		t.Fatalf("expected no applicable candidates or queries, got %+v query %q", got, reader.query)
+	}
+	alerts := append(excluded, alert("partial", `namespace=~"prod|qa",container="app"`), alert("global", ""), alert("unknown", `team="test"`))
+	matches := MatchAlerts(r, alerts)
+	got = e.Evaluate(t.Context(), w, r, matches)
+	if got.Status != domain.Pass || len(got.Candidates) != 3 || got.Candidates[0].Alert != "partial" || got.Candidates[1].Alert != "global" || got.Candidates[2].Alert != "unknown" || reader.query == "" {
+		t.Fatalf("unexpected prod candidates: %+v", got)
+	}
+	w.Namespace = "stage"
+	got = e.Evaluate(t.Context(), w, r, matches)
+	if got.Candidates[0].Alert != "stage" {
+		t.Fatalf("expected stage candidate: %+v", got)
+	}
+}
+
 func TestExpressionMatching(t *testing.T) {
 	now := time.Now()
 	e := Engine{Now: now}
@@ -65,7 +107,7 @@ func TestExpressionMatching(t *testing.T) {
 		{"rollup", "max_over_time(" + base + "[5m]) >= 1", domain.Pass, "expression"},
 		{"max aggregation", "max by(namespace,pod) (max_over_time(" + base + "[5m])) >= 1", domain.Pass, "expression"},
 		{"sum aggregation", "sum by(namespace,pod) (" + base + ") > 0", domain.Pass, "expression"},
-		{"namespace exclusion", metric + `{reason="CrashLoopBackOff",namespace!="production"} > 0`, domain.Fail, "expression"},
+		{"namespace exclusion", metric + `{reason="CrashLoopBackOff",namespace!="production"} > 0`, domain.Fail, ""},
 		{"unrelated reason", metric + `{reason="ImagePullBackOff"} > 0`, domain.Fail, ""},
 		{"excluded reason", metric + `{reason!="CrashLoopBackOff"} > 0`, domain.Fail, ""},
 		{"unrelated metric", `other_metric{reason="CrashLoopBackOff"} > 0`, domain.Fail, ""},

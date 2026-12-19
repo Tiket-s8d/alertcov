@@ -183,7 +183,9 @@ func printTable(out io.Writer, reports []domain.Report, details bool) error {
 			for _, s := range r.Scenarios {
 				fmt.Fprintf(out, "  %s %s: %s\n", s.Status, s.RuleID, s.Reason)
 				for _, a := range s.Candidates {
-					fmt.Fprintf(out, "    %s (%s)\n", a.Alert, a.Group)
+					if a.Alert != "" {
+						fmt.Fprintf(out, "    %s (%s)\n", a.Alert, a.Group)
+					}
 					if a.Expression != "" {
 						fmt.Fprintf(out, "      expression: %s\n", a.Expression)
 					}
