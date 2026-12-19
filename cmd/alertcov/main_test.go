@@ -132,6 +132,30 @@ func TestAuditEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected full results: %s %s", stderr.String(), stdout.String())
 	}
 	multiple.Store(false)
+	oomServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/api/v1/rules":
+			expr := `increase(container_oom_events_total{container!="", container!="POD"}[5m]) > 0 and on (instance) node_labels{owner="test-team"}`
+			fmt.Fprintf(w, `{"status":"success","data":{"groups":[{"name":"nodes","interval":60,"rules":[{"type":"alerting","name":"NodeOOM","query":%q,"health":"ok","lastEvaluation":%q,"datasourceType":"prometheus"}]}]}}`, expr, now)
+		case "/api/v1/query":
+			fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer oomServer.Close()
+	oomArgs := []string{"audit", "--kubeconfig", kubeconfig, "--namespace", "production", "--vmalert", oomServer.URL, "--vm", oomServer.URL, "--rules", "../../rules", "--profile", "../../profiles/kubernetes-full.yaml", "--details"}
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(t.Context(), oomArgs, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "UNKNOWN kubernetes.oomkilled") || !strings.Contains(stdout.String(), "NodeOOM (nodes)") || !strings.Contains(stdout.String(), "PASS alert_exists: loaded alert matched by expression") || strings.Contains(stderr.String(), "kubernetes.oomkilled: no match") {
+		t.Fatalf("expected OOM detection before VM evidence: %s %s", stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "kubernetes.crashloop: no match in vmalert /api/v1/rules (alerts=1 recordings=0)") {
+		t.Fatalf("missing inventory diagnostics: %s", stderr.String())
+	}
 	profile := filepath.Join(t.TempDir(), "profile.yaml")
 	if err := os.WriteFile(profile, []byte("name: payments\nlabel_selector: 'team=payments'\nrules: [kubernetes.crashloop]\n"), 0600); err != nil {
 		t.Fatal(err)

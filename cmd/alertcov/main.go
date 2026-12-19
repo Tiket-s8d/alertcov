@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"strings"
 	"sync"
 	"text/tabwriter"
 	"time"
@@ -18,7 +19,41 @@ import (
 	"alertcov/internal/domain"
 	"alertcov/internal/engine"
 	"alertcov/internal/provider"
+
+	"github.com/VictoriaMetrics/metricsql"
 )
+
+// Text mentions are diagnostic only. They never count as coverage.
+func explainMissingMatch(out io.Writer, rule domain.Rule, inventory domain.Inventory) {
+	fmt.Fprintf(out, "%s: no match in vmalert /api/v1/rules (alerts=%d recordings=%d)\n", rule.ID, len(inventory.Alerts), len(inventory.Recordings))
+	seen := map[string]bool{}
+	for _, spec := range rule.SemanticDefinitions() {
+		if seen[spec.Metric] {
+			continue
+		}
+		seen[spec.Metric] = true
+		var alerts, recordings int
+		for _, a := range inventory.Alerts {
+			if !strings.Contains(a.Query, spec.Metric) {
+				continue
+			}
+			alerts++
+			reason := "selector or expression does not match the configured scenario"
+			if a.DatasourceType != "" && a.DatasourceType != "prometheus" {
+				reason = fmt.Sprintf("unsupported datasource %q", a.DatasourceType)
+			} else if _, err := metricsql.Parse(a.Query); err != nil {
+				reason = "MetricsQL parse error: " + err.Error()
+			}
+			fmt.Fprintf(out, "  %s (%s): %s\n", a.Name, a.Group, reason)
+		}
+		for _, recording := range inventory.Recordings {
+			if strings.Contains(recording.Query, spec.Metric) {
+				recordings++
+			}
+		}
+		fmt.Fprintf(out, "  %s: direct mentions in alerts=%d recordings=%d\n", spec.Metric, alerts, recordings)
+	}
+}
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -124,6 +159,9 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	matches := make(map[string][]engine.MatchedAlert, len(rules))
 	for _, r := range rules {
 		matches[r.ID] = engine.MatchAlerts(r, inventory.Alerts, inventory.Recordings...)
+		if *details && len(matches[r.ID]) == 0 {
+			explainMissingMatch(stderr, r, inventory)
+		}
 	}
 	reports := make([]domain.Report, len(workloads))
 	var wg sync.WaitGroup
