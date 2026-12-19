@@ -1,0 +1,14 @@
+id: queue-depth
+name: Queue depth
+severity: warning
+detect:
+  any_of:
+    - metric: app_queue_depth
+      functions: {any_of: [raw]}
+      condition: {operator: ">", value: 100}
+scope:
+  resource: pod
+checks:
+  - alert_exists
+  - alert_scope
+  - alert_health

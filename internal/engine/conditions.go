@@ -46,12 +46,20 @@ var labelPunctuation = regexp.MustCompile(`[^a-zA-Z0-9_]`)
 
 // Kubernetes metadata is independent evidence. Never use it to fill in an
 // absent label on a PromQL series or to change a join key.
-func objectLabel(pod domain.PodContext, metric, key string) (string, string, bool) {
-	// The raw owner label identifies the workload's Pod, including when
-	// the alert checks an exported owner via node_labels on(instance).
-	if key == "owner" {
-		value, ok := pod.Labels[key]
-		return "Pod owner", value, ok
+func objectLabel(pod domain.PodContext, metric, key string, mappings []domain.LabelMapping) (string, string, bool) {
+	for _, m := range mappings {
+		if m.Metric != metric || m.Label != key {
+			continue
+		}
+		if m.Source == "pod" {
+			v, ok := pod.Labels[m.Key]
+			return "Pod " + m.Key, v, ok
+		}
+		if m.Source == "node" {
+			v, ok := pod.NodeLabels[m.Key]
+			return "Node " + m.Key, v, ok
+		}
+		return "", "", false
 	}
 	var labels map[string]string
 	var kind string
@@ -84,7 +92,7 @@ func objectLabel(pod domain.PodContext, metric, key string) (string, string, boo
 	return "", "", false
 }
 
-func selectorResult(selector *metricsql.MetricExpr, labels map[string]string, complete bool, pod domain.PodContext) scopeResult {
+func selectorResult(selector *metricsql.MetricExpr, labels map[string]string, complete bool, pod domain.PodContext, mappings []domain.LabelMapping) scopeResult {
 	var best scopeResult
 	for _, group := range selector.LabelFilterss {
 		candidate := scopeResult{status: domain.Pass}
@@ -105,7 +113,7 @@ func selectorResult(selector *metricsql.MetricExpr, labels map[string]string, co
 				}
 			}
 			metric := labels["__name__"]
-			if object, expected, ok := objectLabel(pod, metric, filter.Label); ok {
+			if object, expected, ok := objectLabel(pod, metric, filter.Label, mappings); ok {
 				actual += fmt.Sprintf(", Kubernetes %s=%q", object, expected)
 				if status == domain.Pass && value != expected {
 					status = domain.Unknown
@@ -135,11 +143,11 @@ func (g labelGate) describe() string {
 
 // Show the local observation even if the exported series is missing.
 // Kubernetes metadata alone cannot prove the vector join actually works.
-func (g labelGate) unavailable(pod domain.PodContext, reason string) scopeResult {
+func (g labelGate) unavailable(pod domain.PodContext, reason string, mappings []domain.LabelMapping) scopeResult {
 	r := unknown(g.describe(), reason)
 	for _, group := range g.selector.LabelFilterss {
 		for _, filter := range group {
-			if object, value, ok := objectLabel(pod, g.metric, filter.Label); ok {
+			if object, value, ok := objectLabel(pod, g.metric, filter.Label, mappings); ok {
 				r.add(domain.Unknown, string(filter.AppendString(nil)), fmt.Sprintf("Kubernetes %s=%q, metric unconfirmed", object, value))
 			}
 		}

@@ -4,3 +4,10 @@ label_selector: ""
 # Example: label_selector: "team=payments"
 rules:
   - kubernetes.crashloop
+
+# The exported owner on node_labels identifies the workload Pod.
+label_mappings:
+  - metric: node_labels
+    label: owner
+    source: pod
+    key: owner

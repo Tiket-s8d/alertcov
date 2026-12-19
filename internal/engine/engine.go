@@ -19,9 +19,10 @@ type MetricReader interface {
 }
 
 type Engine struct {
-	Metrics      MetricReader
-	ClusterLabel string
-	Now          time.Time
+	LabelMappings []domain.LabelMapping
+	Metrics       MetricReader
+	ClusterLabel  string
+	Now           time.Time
 }
 
 type MatchedAlert struct {
@@ -77,6 +78,16 @@ func MatchAlerts(rule domain.Rule, alerts []domain.Alert, recordingRules ...doma
 	return matches
 }
 
+// CheckExpression runs the audit matcher on a standalone expression.
+// It cannot establish scope or freshness without the live inventory.
+func CheckExpression(rule domain.Rule, query string) error {
+	matches := MatchAlerts(rule, []domain.Alert{{Query: query}})
+	if len(matches) == 0 {
+		return fmt.Errorf("no matching source for %s", rule.ID)
+	}
+	return matches[0].analysisErr
+}
+
 // For unsupported conditions only use direct source selectors to rule out
 // targets. A recording rule could introduce a different source.
 func directHintSelector(expr metricsql.Expr, sem domain.SemanticSpec, recordings recordingIndex) *metricsql.MetricExpr {
@@ -108,13 +119,15 @@ func (a MatchedAlert) existenceCheck() domain.Check {
 	}
 	spec := a.semantic
 	signal := spec.Metric
-	switch spec.Mode {
-	case "increase", "rate":
-		signal = fmt.Sprintf("%s(%s[%s])", spec.Mode, spec.Metric, spec.Window)
-	case "terminating":
+	spec = legacyDefaults(spec)
+	switch {
+	case spec.Window != "":
+		signal = fmt.Sprintf("%s(%s[%s])", spec.Mode, spec.Metric, spec.WindowDescription())
+	case spec.Mode == "age":
 		signal = "time() - " + spec.Metric
-	case "recent_oom":
-		signal += " (OOMKilled within " + spec.Window + ")"
+	}
+	if spec.Requires != nil {
+		signal += fmt.Sprintf(" with %s age < %s", spec.Requires.Metric, spec.Requires.MaxAge)
 	}
 	reason := fmt.Sprintf("loaded alert matched by %s (criterion: %s %s %g)", a.method, signal, spec.Condition.Operator, spec.Condition.Value)
 	return domain.Check{Type: domain.Exists, Status: domain.Pass, Reason: reason}
@@ -182,11 +195,11 @@ func evalSelector(m *metricsql.MetricExpr, labels map[string]string, complete bo
 func staticScope(a MatchedAlert, labels map[string]string) scopeResult {
 	if a.analysisErr != nil {
 		if a.hintSelector != nil && evalSelector(a.hintSelector, labels, false) == domain.Fail {
-			return selectorResult(a.hintSelector, labels, false, domain.PodContext{})
+			return selectorResult(a.hintSelector, labels, false, domain.PodContext{}, nil)
 		}
 		return unknown("expression", a.analysisErr.Error())
 	}
-	result := selectorResult(a.analysis.selector, labels, false, domain.PodContext{})
+	result := selectorResult(a.analysis.selector, labels, false, domain.PodContext{}, nil)
 	if result.status == domain.Fail {
 		return result
 	}
@@ -200,7 +213,7 @@ func staticScope(a MatchedAlert, labels map[string]string) scopeResult {
 				}
 			}
 			if evalSelector(gate.selector, right, false) == domain.Fail {
-				return selectorResult(gate.selector, right, false, domain.PodContext{})
+				return selectorResult(gate.selector, right, false, domain.PodContext{}, nil)
 			}
 		}
 	}
@@ -297,7 +310,7 @@ func (e Engine) observedScope(ctx context.Context, w domain.Workload, c domain.C
 			best.alternative(unknown(a.semantic.Metric, fmt.Sprintf("series node=%q, Pod scheduled on %q", row["node"], pod.NodeName)))
 			continue
 		}
-		candidate := selectorResult(a.analysis.selector, row, true, pod)
+		candidate := selectorResult(a.analysis.selector, row, true, pod, e.LabelMappings)
 		if candidate.status != domain.Fail {
 			candidate.and(e.checkGates(ctx, w, a.analysis.labelGates, row))
 		}
@@ -315,7 +328,7 @@ func (e Engine) observedScope(ctx context.Context, w domain.Workload, c domain.C
 	}
 	missing := unknown(string(a.analysis.selector.AppendString(nil)), reason)
 	for _, gate := range a.analysis.labelGates {
-		missing.and(gate.unavailable(pod, "cannot resolve source join keys: "+strings.Join(gate.keys, ",")))
+		missing.and(gate.unavailable(pod, "cannot resolve source join keys: "+strings.Join(gate.keys, ","), e.LabelMappings))
 	}
 	return missing
 }

@@ -88,7 +88,7 @@ func (e Engine) applyPodLabelGate(ctx context.Context, w domain.Workload, gate l
 		}
 		for _, pod := range batch {
 			if err != nil {
-				matching[pod] = gate.unavailable(w.Pods[pod], "VictoriaMetrics: "+err.Error())
+				matching[pod] = gate.unavailable(w.Pods[pod], "VictoriaMetrics: "+err.Error(), e.LabelMappings)
 				continue
 			}
 			identity := map[string]string{"namespace": w.Namespace, "pod": pod}

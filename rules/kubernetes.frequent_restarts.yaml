@@ -1,16 +1,17 @@
 id: kubernetes.frequent_restarts
 name: Frequent restarts
 severity: critical
-semantic:
-  metric: kube_pod_container_status_restarts_total
-  mode: increase
-  window: 15m
-  condition:
-    operator: ">="
-    value: 3
+detect:
+  any_of:
+    - metric: kube_pod_container_status_restarts_total
+      functions: {any_of: [increase]}
+      window: {min: 15m, max: 15m}
+      condition:
+        operator: ">="
+        value: 3
 scope:
   resource: container
 checks:
-  - type: alert_exists
-  - type: alert_scope
-  - type: alert_health
+  - alert_exists
+  - alert_scope
+  - alert_health

@@ -6,7 +6,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -16,7 +15,8 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 )
 
-func decode(path string, target any) error {
+// DecodeFile accepts one YAML document and rejects unknown fields.
+func DecodeFile(path string, target any) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -36,7 +36,7 @@ func decode(path string, target any) error {
 
 func Load(dir, profilePath string) (domain.Profile, []domain.Rule, error) {
 	var profile domain.Profile
-	if err := decode(profilePath, &profile); err != nil {
+	if err := DecodeFile(profilePath, &profile); err != nil {
 		return profile, nil, err
 	}
 	if strings.TrimSpace(profile.Name) == "" || len(profile.Rules) == 0 {
@@ -47,6 +47,9 @@ func Load(dir, profilePath string) (domain.Profile, []domain.Rule, error) {
 		return profile, nil, fmt.Errorf("%s: invalid label_selector: %w", profilePath, err)
 	}
 	profile.LabelSelector = selector.String()
+	if err := domain.ValidateLabelMappings(profile.LabelMappings); err != nil {
+		return profile, nil, fmt.Errorf("%s: %w", profilePath, err)
+	}
 	var rules []domain.Rule
 	seen := map[string]bool{}
 	for _, id := range profile.Rules {
@@ -54,12 +57,12 @@ func Load(dir, profilePath string) (domain.Profile, []domain.Rule, error) {
 			return profile, nil, fmt.Errorf("invalid or duplicate rule ID %q", id)
 		}
 		seen[id] = true
-		var rule domain.Rule
-		if err := decode(filepath.Join(dir, id+".yaml"), &rule); err != nil {
+		rule, err := LoadRule(filepath.Join(dir, id+".yaml"))
+		if err != nil {
 			return profile, nil, err
 		}
-		if err := validate(id, rule); err != nil {
-			return profile, nil, err
+		if rule.ID != id {
+			return profile, nil, fmt.Errorf("%s: unexpected rule ID %q", id, rule.ID)
 		}
 		rules = append(rules, rule)
 	}
@@ -85,11 +88,11 @@ func validate(id string, r domain.Rule) error {
 		if !slices.Equal(sem.Alternatives, r.SemanticDefinition().Alternatives) {
 			return fmt.Errorf("%s: semantic alternatives must share the same required reasons", id)
 		}
-		if !regexp.MustCompile("^[a-zA-Z_:][a-zA-Z0-9_:]*$").MatchString(sem.Metric) {
+		if !metricName.MatchString(sem.Metric) {
 			return fmt.Errorf("%s: invalid semantic metric", id)
 		}
 		for key := range sem.Labels {
-			if !regexp.MustCompile("^[a-zA-Z_][a-zA-Z0-9_]*$").MatchString(key) || key == "__name__" || key == "namespace" || key == "pod" || key == "container" {
+			if !labelName.MatchString(key) || key == "__name__" || key == "namespace" || key == "pod" || key == "container" {
 				return fmt.Errorf("%s: invalid semantic label %q", id, key)
 			}
 		}
@@ -131,7 +134,7 @@ func validateSemantic(s domain.SemanticSpec) error {
 		}
 		seen[reason] = true
 	}
-	if s.Mode == "recent_oom" || s.Mode == "increase" || s.Mode == "rate" {
+	if s.Mode == "recent_oom" || s.Mode == "increase" || s.Mode == "rate" || s.MinWindow != "" {
 		window, err := time.ParseDuration(s.Window)
 		if err != nil || window < time.Second {
 			return fmt.Errorf("positive window of at least 1s required")
@@ -142,6 +145,9 @@ func validateSemantic(s domain.SemanticSpec) error {
 	c := s.Condition
 	if math.IsNaN(c.Value) || math.IsInf(c.Value, 0) {
 		return fmt.Errorf("invalid threshold")
+	}
+	if s.MinWindow != "" || s.Mode == "raw" || s.Mode == "age" {
+		return validateComparison(c)
 	}
 	switch s.Mode {
 	case "recent_oom":

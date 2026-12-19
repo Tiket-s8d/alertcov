@@ -12,3 +12,10 @@ rules:
   - kubernetes.init_container_failed
   - kubernetes.pod_terminating
   - kubernetes.pod_failed
+
+# The exported owner on node_labels identifies the workload Pod.
+label_mappings:
+  - metric: node_labels
+    label: owner
+    source: pod
+    key: owner

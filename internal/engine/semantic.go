@@ -107,13 +107,14 @@ func containsSource(expr metricsql.Expr, semantic domain.SemanticSpec, recording
 }
 
 func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
+	semantic = legacyDefaults(semantic)
 	b, ok := expr.(*metricsql.BinaryOpExpr)
 	if !ok || b.Bool {
 		return semanticAnalysis{}, fmt.Errorf("unsupported alert condition")
 	}
 	if b.Op == "and" {
-		if semantic.Mode == "recent_oom" && b.GroupModifier.Op == "on" && slices.Contains(b.GroupModifier.Args, "container") && containsSource(b.Right, domain.SemanticSpec{Metric: terminationTimestamp}, nil, map[string]bool{}) {
-			return analyzeRecentOOM(b, semantic, recordings, stack)
+		if req := semantic.Requires; req != nil && containsSource(b.Right, domain.SemanticSpec{Metric: req.Metric}, nil, map[string]bool{}) {
+			return analyzeTimestampJoin(b, semantic, recordings, stack)
 		}
 		return analyzeLabelAnd(b, semantic, recordings, stack, true)
 	}
@@ -121,15 +122,15 @@ func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordi
 	if err != nil {
 		return semanticAnalysis{}, err
 	}
-	switch semantic.Mode {
-	case "increase", "rate", "terminating":
-		return analyzeTimedMetric(operand, condition, semantic, recordings, stack)
-	case "recent_oom":
-		return semanticAnalysis{}, fmt.Errorf("last OOM reason requires a matching recent termination timestamp")
-	case "", "binary":
-		// Compare both possible inputs. A sum may also produce values above one.
-	default:
-		return semanticAnalysis{}, fmt.Errorf("unsupported semantic mode %q", semantic.Mode)
+	if semantic.Requires != nil {
+		return semanticAnalysis{}, fmt.Errorf("missing age check for %s", semantic.Requires.Metric)
+	}
+	if semantic.Mode != "" && semantic.Mode != "binary" {
+		result, err := analyzeNumericMetric(operand, condition, semantic, recordings, stack)
+		if err == nil && includesHealthyState(result.selector, semantic) {
+			return semanticAnalysis{}, fmt.Errorf("selector also includes the configured healthy state")
+		}
+		return result, err
 	}
 	if condition.Matches(0) != semantic.Condition.Matches(0) || condition.Matches(1) != semantic.Condition.Matches(1) {
 		return semanticAnalysis{}, fmt.Errorf("comparison %s %g must detect 1 and reject 0", condition.Operator, condition.Value)
@@ -139,7 +140,7 @@ func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordi
 		return result, err
 	}
 	if includesHealthyState(result.selector, semantic) {
-		return semanticAnalysis{}, fmt.Errorf("selector also includes a healthy pod state")
+		return semanticAnalysis{}, fmt.Errorf("selector also includes the configured healthy state")
 	}
 	if result.mayExceedOne && condition.Operator != ">" && condition.Operator != ">=" && !(condition.Operator == "!=" && condition.Value == 0) {
 		return semanticAnalysis{}, fmt.Errorf("comparison may miss aggregated positive values")
@@ -150,15 +151,11 @@ func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordi
 // Phase and readiness emit a series for each possible value. Testing the
 // entire family for >0 would select healthy pods as well as failed ones.
 func includesHealthyState(selector *metricsql.MetricExpr, semantic domain.SemanticSpec) bool {
-	healthy := sourceLabels(semantic)
-	switch semantic.Metric {
-	case "kube_pod_status_phase":
-		healthy["phase"] = "Running"
-	case "kube_pod_status_ready":
-		healthy["condition"] = "true"
-	default:
+	if len(semantic.HealthyLabels) == 0 {
 		return false
 	}
+	healthy := sourceLabels(semantic)
+	maps.Copy(healthy, semantic.HealthyLabels)
 	for _, group := range selector.LabelFilterss {
 		if possibleSource(group, semantic) && evalFilters(group, healthy, false) != domain.Fail {
 			return true
@@ -211,11 +208,11 @@ func (result *semanticAnalysis) applyAggregation(node *metricsql.AggrFuncExpr) {
 }
 
 func traceMetric(expr metricsql.Expr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
-	counter := semantic.Mode == "increase" || semantic.Mode == "rate"
+	rangeFunction := semantic.Window != ""
 	switch node := expr.(type) {
 	case *metricsql.MetricExpr:
-		if counter && isDirectSource(node, semantic.Metric) {
-			return semanticAnalysis{}, fmt.Errorf("raw counter requires %s over %s", semantic.Mode, semantic.Window)
+		if rangeFunction && isDirectSource(node, semantic.Metric) {
+			return semanticAnalysis{}, fmt.Errorf("raw metric requires %s over %s", semantic.Mode, semantic.WindowDescription())
 		}
 		return traceSelector(node, semantic, recordings, stack)
 	case *metricsql.AggrFuncExpr:
@@ -229,10 +226,10 @@ func traceMetric(expr metricsql.Expr, semantic domain.SemanticSpec, recordings r
 		result.applyAggregation(node)
 		return result, nil
 	case *metricsql.FuncExpr:
-		if counter {
-			return traceCounter(node, semantic, recordings, stack)
+		if rangeFunction {
+			return traceRangeFunction(node, semantic, recordings, stack)
 		}
-		if node.Name != "max_over_time" || len(node.Args) != 1 {
+		if semantic.Mode == "raw" || node.Name != "max_over_time" || len(node.Args) != 1 {
 			return semanticAnalysis{}, fmt.Errorf("unsupported function %s", node.Name)
 		}
 		rollup, ok := node.Args[0].(*metricsql.RollupExpr)
@@ -244,8 +241,8 @@ func traceMetric(expr metricsql.Expr, semantic domain.SemanticSpec, recordings r
 		if node.Op == "and" {
 			return analyzeLabelAnd(node, semantic, recordings, stack, false)
 		}
-		if counter {
-			return semanticAnalysis{}, fmt.Errorf("unsupported transformation of counter")
+		if rangeFunction || semantic.Mode == "raw" {
+			return semanticAnalysis{}, fmt.Errorf("unsupported transformation of numeric signal")
 		}
 		return analyzeCondition(node, semantic, recordings, stack)
 	default:

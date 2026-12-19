@@ -1,16 +1,17 @@
 id: kubernetes.pod_terminating
 name: Pod stuck terminating
 severity: critical
-semantic:
-  metric: kube_pod_deletion_timestamp
-  mode: terminating
-  condition:
-    operator: ">"
-    value: 900
+detect:
+  any_of:
+    - metric: kube_pod_deletion_timestamp
+      functions: {any_of: [age]}
+      condition:
+        operator: ">"
+        value: 900
 scope:
   resource: pod
   include: deleting
 checks:
-  - type: alert_exists
-  - type: alert_scope
-  - type: alert_health
+  - alert_exists
+  - alert_scope
+  - alert_health

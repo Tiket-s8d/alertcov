@@ -58,7 +58,7 @@ func TestNodeAndPodEvidence(t *testing.T) {
 				reader[`kube_node_labels{node="worker-1"} == 1`] = []map[string]string{{"__name__": "kube_node_labels", "node": "worker-1", "label_ops_io_team": tt.right}}
 				reader[`kube_pod_labels{pod=~"api"} == 1`] = []map[string]string{{"__name__": "kube_pod_labels", "pod": "api", "namespace": "prod", "label_example_org_team_name": tt.right}}
 			}
-			e := Engine{Now: now, Metrics: reader}
+			e := Engine{Now: now, Metrics: reader, LabelMappings: []domain.LabelMapping{{Metric: "node_labels", Label: "owner", Source: "pod", Key: "owner"}}}
 			a := domain.Alert{Name: "custom", Query: metric + `{reason="CrashLoopBackOff"} > 0` + tt.gate, Health: "ok", LastEvaluation: now, Interval: time.Minute}
 			got := e.Evaluate(t.Context(), w, r, MatchAlerts(r, []domain.Alert{a}))
 			target := got.Candidates[0].Targets[0]
@@ -82,7 +82,7 @@ func TestPodOwnersOnSharedNode(t *testing.T) {
 		rows[source] = append(rows[source], map[string]string{"__name__": "container_oom_events_total", "namespace": "prod", "pod": item.pod, "container": "app", "instance": "shared"})
 		rows[podQuery] = append(rows[podQuery], map[string]string{"__name__": "kube_pod_labels", "namespace": "prod", "pod": item.pod, "label_owner": item.owner})
 	}
-	e := Engine{Now: now, Metrics: rows}
+	e := Engine{Now: now, Metrics: rows, LabelMappings: []domain.LabelMapping{{Metric: "node_labels", Label: "owner", Source: "pod", Key: "owner"}}}
 	r := domain.Rule{ID: "kubernetes.oomkilled", Semantic: &domain.SemanticSpec{Metric: "container_oom_events_total", Mode: "increase", Window: "5m", Condition: domain.Condition{Operator: ">"}}}
 	for _, tc := range []struct {
 		gate string

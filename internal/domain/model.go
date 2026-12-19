@@ -1,6 +1,11 @@
 package domain
 
-import "time"
+import (
+	"fmt"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
 
 type Status string
 
@@ -23,6 +28,16 @@ type CheckSpec struct {
 	Type CheckType `yaml:"type"`
 }
 
+func (c *CheckSpec) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode {
+		return node.Decode(&c.Type)
+	}
+	if node.Kind != yaml.MappingNode || len(node.Content) != 2 || node.Content[0].Value != "type" {
+		return fmt.Errorf("line %d: expected a check name or {type: name}", node.Line)
+	}
+	return node.Content[1].Decode(&c.Type)
+}
+
 // Match is accepted for compatibility with existing YAML. The matcher
 // always evaluates the semantic definition, including legacy CrashLoop.
 type Match struct {
@@ -37,12 +52,28 @@ type Condition struct {
 }
 
 type SemanticSpec struct {
-	Mode         string            `yaml:"mode"`
-	Window       string            `yaml:"window"`
-	Alternatives []string          `yaml:"reasons"`
-	Metric       string            `yaml:"metric"`
-	Labels       map[string]string `yaml:"labels"`
-	Condition    Condition         `yaml:"condition"`
+	MinWindow     string                `yaml:"-" json:"min_window,omitempty"`
+	HealthyLabels map[string]string     `yaml:"-" json:"healthy_labels,omitempty"`
+	Requires      *TimestampRequirement `yaml:"-" json:"requires,omitempty"`
+	Mode          string                `yaml:"mode"`
+	Window        string                `yaml:"window"`
+	Alternatives  []string              `yaml:"reasons"`
+	Metric        string                `yaml:"metric"`
+	Labels        map[string]string     `yaml:"labels"`
+	Condition     Condition             `yaml:"condition"`
+}
+
+type TimestampRequirement struct {
+	Metric string   `yaml:"metric" json:"metric"`
+	MaxAge string   `yaml:"max_age" json:"max_age"`
+	On     []string `yaml:"on" json:"on"`
+}
+
+func (s SemanticSpec) WindowDescription() string {
+	if s.MinWindow != "" && s.MinWindow != s.Window {
+		return s.MinWindow + ".." + s.Window
+	}
+	return s.Window
 }
 
 type Rule struct {
@@ -95,9 +126,10 @@ func (c Condition) Matches(value float64) bool {
 }
 
 type Profile struct {
-	Name          string   `yaml:"name"`
-	LabelSelector string   `yaml:"label_selector"`
-	Rules         []string `yaml:"rules"`
+	LabelMappings []LabelMapping `yaml:"label_mappings"`
+	Name          string         `yaml:"name"`
+	LabelSelector string         `yaml:"label_selector"`
+	Rules         []string       `yaml:"rules"`
 }
 
 type Container struct {

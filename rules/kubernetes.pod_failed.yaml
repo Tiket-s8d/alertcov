@@ -1,17 +1,19 @@
 id: kubernetes.pod_failed
 name: Pod failed
 severity: critical
-semantic:
-  metric: kube_pod_status_phase
-  labels:
-    phase: Failed
-  condition:
-    operator: ">"
-    value: 0
+detect:
+  any_of:
+    - metric: kube_pod_status_phase
+      labels:
+        phase: Failed
+      healthy_labels: {phase: Running}
+      condition:
+        operator: ">"
+        value: 0
 scope:
   resource: pod
   include: failed
 checks:
-  - type: alert_exists
-  - type: alert_scope
-  - type: alert_health
+  - alert_exists
+  - alert_scope
+  - alert_health

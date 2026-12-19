@@ -1,36 +1,22 @@
 id: kubernetes.oomkilled
 name: Recent OOMKilled
 severity: critical
-semantic:
-  metric: kube_pod_container_status_last_terminated_reason
-  mode: recent_oom
-  window: 15m
-  labels:
-    reason: OOMKilled
-  condition:
-    operator: ">"
-    value: 0
-semantic_alternatives:
-  - &increase
-    metric: container_oom_events_total
-    mode: increase
-    window: 5m
-    condition: {operator: ">", value: 0}
-  - {<<: *increase, window: 10m}
-  - {<<: *increase, window: 15m}
-  - &one_event
-    <<: *increase
-    condition: {operator: ">=", value: 1}
-  - {<<: *one_event, window: 10m}
-  - {<<: *one_event, window: 15m}
-  - &rate
-    <<: *increase
-    mode: rate
-  - {<<: *rate, window: 10m}
-  - {<<: *rate, window: 15m}
+detect:
+  any_of:
+    - metric: kube_pod_container_status_last_terminated_reason
+      labels:
+        reason: OOMKilled
+      condition:
+        operator: ">"
+        value: 0
+      requires: {metric: kube_pod_container_status_last_terminated_timestamp, max_age: 15m, on: [namespace, pod, container]}
+    - metric: container_oom_events_total
+      functions: {any_of: [increase, rate]}
+      window: {min: 1m, max: 15m}
+      condition: {detect_positive_delta: true}
 scope:
   resource: container
 checks:
-  - type: alert_exists
-  - type: alert_scope
-  - type: alert_health
+  - alert_exists
+  - alert_scope
+  - alert_health

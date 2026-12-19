@@ -69,8 +69,11 @@ func main() {
 
 func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(out, "Usage: alertcov audit [flags] | alertcov validate [flags]")
+		fmt.Fprintln(out, "Usage: alertcov audit [flags] | alertcov validate [flags] | alertcov simulate --rule FILE --case FILE [--expr QUERY]")
 		return nil
+	}
+	if args[0] == "simulate" {
+		return runSimulation(args[1:], out, stderr)
 	}
 	if args[0] != "audit" && args[0] != "validate" {
 		return fmt.Errorf("unknown command %q", args[0])
@@ -159,7 +162,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 			fmt.Fprintf(stderr, "workloads=%d rules=%d vm_requests=%d vm_errors=%d duration=%s\n", len(workloads), len(rules), metrics.Stats.Requests.Load(), metrics.Stats.Errors.Load(), time.Since(started).Round(time.Millisecond))
 		}()
 	}
-	e := engine.Engine{Metrics: metrics, ClusterLabel: *clusterLabel, Now: time.Now()}
+	e := engine.Engine{Metrics: metrics, ClusterLabel: *clusterLabel, Now: time.Now(), LabelMappings: profile.LabelMappings}
 	matches := make(map[string][]engine.MatchedAlert, len(rules))
 	for _, r := range rules {
 		matches[r.ID] = engine.MatchAlerts(r, inventory.Alerts, inventory.Recordings...)

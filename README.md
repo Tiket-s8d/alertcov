@@ -16,7 +16,7 @@ Go CLI для аудита правил vmalert, покрывающих Kubernet
 | Сценарий | Область | Что должно обнаруживать правило |
 | --- | --- | --- |
 | [CrashLoopBackOff](rules/kubernetes.crashloop.yaml) | Контейнер | Ожидание с причиной CrashLoopBackOff |
-| [OOMKilled](rules/kubernetes.oomkilled.yaml) | Контейнер | Последнее завершение по OOMKilled за 15 минут или рост счётчика OOM за 5, 10 либо 15 минут |
+| [OOMKilled](rules/kubernetes.oomkilled.yaml) | Контейнер | Последнее завершение по OOMKilled за 15 минут или рост счётчика OOM за окно от 1 до 15 минут |
 | [Частые перезапуски](rules/kubernetes.frequent_restarts.yaml) | Контейнер | Как минимум 3 перезапуска за 15 минут |
 | [Загрузка образа](rules/kubernetes.image_pull_failed.yaml) | Контейнер | ErrImagePull и ImagePullBackOff |
 | [Ошибка запуска](rules/kubernetes.container_start_failed.yaml) | Контейнер | CreateContainerConfigError и CreateContainerError |
@@ -27,13 +27,13 @@ Go CLI для аудита правил vmalert, покрывающих Kubernet
 | [Зависшее удаление](rules/kubernetes.pod_terminating.yaml) | Pod | С момента запроса на удаление прошло больше 900 секунд |
 | [Failed](rules/kubernetes.pod_failed.yaml) | Pod | Фаза Failed |
 
-Пороги задаются в [YAML-правилах](rules). Если указано несколько обязательных причин в `semantic.reasons`, каждая должна быть покрыта хотя бы одним здоровым алертом. Вместе они дают один сценарий. Для Pod без init-контейнеров сценарий инициализации получает SKIPPED.
+Пороги задаются в [YAML-правилах](rules). Если указано несколько обязательных причин в `reasons`, каждая должна быть покрыта хотя бы одним здоровым алертом. Вместе они дают один сценарий. Для Pod без init-контейнеров сценарий инициализации получает SKIPPED.
 
 Состояния и метрики описаны в [Pod Lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/) и [каталоге kube-state-metrics](https://github.com/kubernetes/kube-state-metrics/blob/main/docs/metrics/workload/pod-metrics.md).
 
 ## Запуск
 
-Требования — Go 1.24.4 или новее, доступ к Kubernetes API, vmalert и VictoriaMetrics. Работает с обычным kubeconfig и текущим контекстом. У Kubernetes-учётной записи должны быть права `list` на Deployments, ReplicaSets и Pods в проверяемых namespace.
+Для сборки нужен Go 1.24.4 или новее. Команды `validate` и `simulate` работают локально. Для `audit` нужен доступ к Kubernetes API, vmalert и VictoriaMetrics. Используются обычный kubeconfig и текущий контекст. У Kubernetes-учётной записи должны быть права `list` на Deployments, ReplicaSets и Pods в проверяемых namespace.
 
 Для сверки меток нод нужно кластерное право `list` на `nodes`. Если хотя бы один выбранный Pod назначен на ноду, аудитор один раз читает `GET /api/v1/nodes`. При отказе Kubernetes CLI пишет предупреждение в stderr и продолжает проверку по доступным данным Pod и VictoriaMetrics.
 
@@ -97,34 +97,76 @@ rules:
 
 Принадлежность Pod к Deployment устанавливается по UID цепочки Pod → ReplicaSet → Deployment через controller ownerReferences. В зависимости от scope проверяются обычные контейнеры, init-контейнеры или Pod. Для Failed и Terminating учитываются активные Pod и соответствующие завершённые либо удаляемые Pod, доступные в момент аудита.
 
-## Формат YAML
+## Как добавить проверку через YAML
 
-`rules/kubernetes.crashloop.yaml` описывает сценарий.
+1. Создайте файл `rules/<id>.yaml`. Имя файла до `.yaml` должно совпадать с полем `id`. Для начала можно скопировать [пример с очередью](examples/queue-depth.yaml).
+2. Добавьте ID в список `rules` выбранного профиля. Удобно начать с [отдельного профиля](examples/profile.yaml).
+3. Выполните `./alertcov validate --profile profiles/kubernetes-full.yaml` для изменённого профиля. Следующий запуск `audit` прочитает файлы заново. Пересборка для новых сценариев на поддерживаемых операциях не нужна.
 
 ```yaml
-id: kubernetes.crashloop
-name: Pod CrashLoopBackOff
-severity: critical
-semantic:
-  metric: kube_pod_container_status_waiting_reason
-  labels:
-    reason: CrashLoopBackOff
-  condition:
-    operator: ">"
-    value: 0
-scope:
-  resource: container
-checks:
-  - type: alert_exists
-  - type: alert_scope
-  - type: alert_health
+id: queue-depth
+name: Queue depth
+severity: warning
+detect:
+  any_of:
+    - metric: app_queue_depth
+      functions: {any_of: [raw]}
+      condition: {operator: ">", value: 100}
+scope: {resource: pod}
+checks: [alert_exists, alert_scope, alert_health]
 ```
 
-Блок `semantic` задаёт метрику, labels и условие. Режим `binary` по умолчанию проверяет различение значений 0 и 1. В прежних правилах CrashLoopBackOff без блока `semantic` действует исходное определение сценария.
+Этот сценарий проверяет, есть ли у каждого Pod алерт с условием `app_queue_depth > 100`. Аудитор читает YAML как критерии проверки и сопоставляет их с деревом реального выражения из vmalert. Создание алертов в кластере в задачу аудитора не входит.
 
-Поле `semantic_alternatives` содержит список дополнительных вариантов в том же формате, что и `semantic`. Для каждого контейнера достаточно одного варианта с успешными Exists, Scope и Health. Все варианты вместе дают один сценарий. Если задан список обязательных `reasons`, он должен совпадать у всех вариантов.
+| Поле | Что задаёт |
+| --- | --- |
+| `detect.any_of` | Варианты одного сценария. Для каждой цели достаточно одного варианта с успешными Exists, Scope и Health. |
+| `metric`, `labels` | Исходная метрика и значения меток при отказе. Идентификаторы `namespace`, `pod` и `container` берутся из проверяемой цели. |
+| `healthy_labels` | Значения меток нормального состояния. Например, `phase: Running` защищает от ложного совпадения с запросом ко всем фазам Pod. |
+| `reasons` | Список обязательных значений метки `reason`. Все варианты должны задавать одинаковый список. Нельзя одновременно задавать `labels.reason`. |
+| `functions.any_of` | `binary` по умолчанию различает 0 и 1, допускает `max_over_time`. `raw` требует прямого числового сравнения. `age` проверяет `time() - metric` в секундах. Для функций одного диапазона, например `increase`, `rate` или `avg_over_time`, нужно окно. |
+| `window` | Включительные границы `min` и `max`. Одинаковые границы задают точное окно. Для `raw`, `age` и `binary` поле опускается. |
+| `condition` | Для числовых условий должны совпасть оператор и порог. Для `binary` подходят сравнения, которые принимают 1 и отвергают 0. |
+| `requires` | Дополнительная проверка времени события через `and on(...) (time() - metric < max_age)`. Ключи соединения задаются в `on`, длительность в `max_age`. |
+| `scope.resource` | Единица проверки — `pod`, `container` или `init_container`. Для Pod можно добавить `include: failed` или `include: deleting`. |
 
-В [правиле OOMKilled](rules/kubernetes.oomkilled.yaml) заданы три условия для `container_oom_events_total`. Для каждого доступны окна 5, 10 и 15 минут. YAML-якоря позволяют добавить окно одной строкой, например `- {<<: *increase, window: 20m}`. Простое сравнение накопленного счётчика с нулём даёт UNKNOWN, поскольку событие могло произойти давно.
+Пример из [правила OOMKilled](rules/kubernetes.oomkilled.yaml) допускает два источника сигнала.
+
+```yaml
+detect:
+  any_of:
+    - metric: kube_pod_container_status_last_terminated_reason
+      labels: {reason: OOMKilled}
+      condition: {operator: ">", value: 0}
+      requires:
+        metric: kube_pod_container_status_last_terminated_timestamp
+        max_age: 15m
+        on: [namespace, pod, container]
+    - metric: container_oom_events_total
+      functions: {any_of: [increase, rate]}
+      window: {min: 1m, max: 15m}
+      condition: {detect_positive_delta: true}
+```
+
+`detect_positive_delta: true` допускает `increase(...) > 0`, `increase(...) >= 1` и `rate(...) > 0`. В диапазон попадает и `7m`. Сравнение накопленного счётчика с нулём даёт UNKNOWN, поскольку событие могло произойти давно.
+
+Старые файлы с `semantic`, `semantic_alternatives` и `checks: [{type: alert_exists}, ...]` по-прежнему читаются. В одном файле используйте один формат описания условий.
+
+### Проверка без кластера
+
+```sh
+./alertcov validate --rules examples --profile examples/profile.yaml
+./alertcov simulate --rule examples/queue-depth.yaml --case examples/queue-depth-case.yaml
+./alertcov simulate --rule rules/kubernetes.oomkilled.yaml --case examples/oom-case.yaml
+```
+
+`simulate` проверяет совпадение выражения с правилом и вычисляет его на двух наборах синтетических данных. Успех требует `healthy_fires=false` и `failure_fires=true`. При ошибке, неподдерживаемом выражении или несовпадении команда возвращает код 1. Для проверки своего выражения добавьте `--expr 'app_queue_depth > 100'`.
+
+В [примере OOM](examples/oom-case.yaml) серии соединяются по `instance`. Если изменить `owner` только в фильтре, выражение пропустит сбой. Наборы `healthy` и `failure` задают регулярные отсчёты с шагом `step`. Внутри каждого набора серии должны быть одинаковой длины. Для окна `7m` при шаге `1m` нужны восемь значений с исходной точкой. Для `time()` задайте поле `at` в Unix-секундах.
+
+Симуляция оценивает последнюю точку. Поддерживаются селекторы, сравнения со скаляром, `increase`, `rate`, `min_over_time`, `max_over_time`, `avg_over_time`, `sum_over_time`, `sum`, `max` и `and on(...)`. Рост счётчика учитывает сбросы без экстраполяции. Длительность `for`, цепочки recording rules, реальные Scope и Health в симуляции не проверяются. Сам `audit` сохраняет прежний расчёт покрытия.
+
+### Примеры распознаваемых выражений
 
 Анализатор сверяет операцию, порог и длительность окна с каждым вариантом правила. Для `increase` и `rate` он также раскрывает recording rules, которые вычисляют прирост или скорость по исходному счётчику. Полный профиль распознаёт следующие формы выражений.
 
@@ -149,15 +191,19 @@ time() - kube_pod_deletion_timestamp > 900
 
 В JSON `match_method` принимает значение `expression` для прямого совпадения или `recording_rule` для раскрытого правила записи. Если найдена подходящая метрика, но условие подтвердить нельзя, метод `expression_hint` даёт UNKNOWN на этапе Exists. Например, `up == 0` с меткой `coverage_rule: kubernetes.oomkilled` при отсутствии других алертов даёт FAIL, а `increase(container_oom_events_total[5m]) > 0` проходит Exists без меток алерта. В `--details` видны исходное выражение и подтверждённый критерий.
 
-`profiles/kubernetes-deployment.yaml` объединяет сценарии:
+### Связь меток метрики и Kubernetes
+
+В поставляемых профилях сопоставление `node_labels.owner` с меткой `owner` самого Pod задано явно.
 
 ```yaml
-name: kubernetes-deployment
-rules:
-  - kubernetes.crashloop
+label_mappings:
+  - metric: node_labels
+    label: owner
+    source: pod
+    key: owner
 ```
 
-Для нового сценария с поддерживаемой семантикой добавьте YAML в каталог и его ID в профиль. Команда `validate` проверяет ссылки, поля, режим, окно, порог и обязательные проверки.
+Для метки ноды укажите `source: node`. Поле `key` содержит имя метки Kubernetes, например `example.org/team-name`. Каждая пара `metric` и `label` может встречаться в профиле один раз. В собственный профиль добавьте необходимые сопоставления явно. Они используются для сверки с данными Kubernetes и сохраняют реальные ключи соединения PromQL.
 
 ## Семантика проверок
 
@@ -192,7 +238,7 @@ sum by (namespace, pod) (kube_pod_container_status_waiting_reason{reason="CrashL
 
 ### Диагностика меток Pod и Node
 
-Флаг `--details` показывает условия по каждому Pod и контейнеру. Значение `owner` для сверки берётся из `metadata.labels.owner` конкретного Pod. Если kube-state-metrics экспортирует эту метку как `label_owner`, фильтр по владельцу Pod можно записать так.
+Флаг `--details` показывает условия по каждому Pod и контейнеру. В стандартных профилях значение `owner` для сверки берётся из `metadata.labels.owner` конкретного Pod. Если kube-state-metrics экспортирует эту метку как `label_owner`, фильтр по владельцу Pod можно записать так.
 
 ```promql
 increase(container_oom_events_total{container!="",container!="POD"}[5m]) > 0
@@ -264,4 +310,5 @@ Coverage = PASS / (PASS + FAIL + UNKNOWN) × 100. При нулевом знам
 - `internal/catalog` — загрузка и проверка YAML.
 - `internal/provider` — Kubernetes, vmalert и VictoriaMetrics.
 - `internal/engine` — сопоставление, анализ AST, статус здоровья, агрегация.
+- `internal/simulate` — локальная проверка выражений на синтетических данных.
 - `cmd/alertcov` — CLI и отчёты.

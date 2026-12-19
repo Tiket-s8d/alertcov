@@ -1,16 +1,18 @@
 id: kubernetes.pod_not_ready
 name: Pod not ready
 severity: critical
-semantic:
-  metric: kube_pod_status_ready
-  labels:
-    condition: "false"
-  condition:
-    operator: ">"
-    value: 0
+detect:
+  any_of:
+    - metric: kube_pod_status_ready
+      labels:
+        condition: "false"
+      healthy_labels: {condition: "true"}
+      condition:
+        operator: ">"
+        value: 0
 scope:
   resource: pod
 checks:
-  - type: alert_exists
-  - type: alert_scope
-  - type: alert_health
+  - alert_exists
+  - alert_scope
+  - alert_health

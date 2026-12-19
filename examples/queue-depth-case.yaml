@@ -1,0 +1,10 @@
+expr: app_queue_depth > 100
+step: 1m
+healthy:
+  - metric: app_queue_depth
+    labels: {namespace: test, pod: worker-1}
+    values: [40, 100]
+failure:
+  - metric: app_queue_depth
+    labels: {namespace: test, pod: worker-1}
+    values: [40, 101]

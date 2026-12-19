@@ -72,11 +72,11 @@ func (e Engine) checkGate(ctx context.Context, w domain.Workload, g labelGate, l
 	pod := w.Pods[labels["pod"]]
 	for _, key := range g.keys {
 		if labels[key] == "" {
-			return g.unavailable(pod, fmt.Sprintf("source series missing join key %q", key))
+			return g.unavailable(pod, fmt.Sprintf("source series missing join key %q", key), e.LabelMappings)
 		}
 	}
 	if e.Metrics == nil {
-		return g.unavailable(pod, "VictoriaMetrics unavailable")
+		return g.unavailable(pod, "VictoriaMetrics unavailable", e.LabelMappings)
 	}
 	query := g.metric + "{" + g.queryKeys(labels) + "}"
 	if g.requireOne {
@@ -84,7 +84,7 @@ func (e Engine) checkGate(ctx context.Context, w domain.Workload, g labelGate, l
 	}
 	rows, err := e.Metrics.QueryLabels(ctx, query, e.Now)
 	if err != nil {
-		return g.unavailable(pod, "VictoriaMetrics: "+err.Error())
+		return g.unavailable(pod, "VictoriaMetrics: "+err.Error(), e.LabelMappings)
 	}
 	return e.matchGateRows(w, g, labels, rows)
 }
@@ -103,16 +103,16 @@ func (e Engine) matchGateRows(w domain.Workload, g labelGate, labels map[string]
 		}
 		if !same {
 			if evalSelector(g.selector, row, true) != domain.Fail {
-				best.alternative(g.unavailable(pod, identity+" matches another namespace or cluster"))
+				best.alternative(g.unavailable(pod, identity+" matches another namespace or cluster", e.LabelMappings))
 			}
 			continue
 		}
 		if (g.metric == "node_labels" || g.metric == "kube_node_labels") && pod.NodeName != "" && row["node"] != "" && row["node"] != pod.NodeName {
-			best.alternative(g.unavailable(pod, fmt.Sprintf("%s maps to node=%q, Pod scheduled on %q", identity, row["node"], pod.NodeName)))
+			best.alternative(g.unavailable(pod, fmt.Sprintf("%s maps to node=%q, Pod scheduled on %q", identity, row["node"], pod.NodeName), e.LabelMappings))
 			continue
 		}
 		if g.metric == "kube_pod_labels" && pod.UID != "" && row["uid"] != "" && row["uid"] != pod.UID {
-			best.alternative(g.unavailable(pod, fmt.Sprintf("series uid=%q differs from current Pod uid=%q", row["uid"], pod.UID)))
+			best.alternative(g.unavailable(pod, fmt.Sprintf("series uid=%q differs from current Pod uid=%q", row["uid"], pod.UID), e.LabelMappings))
 			continue
 		}
 		candidate := scopeResult{status: domain.Pass}
@@ -125,14 +125,14 @@ func (e Engine) matchGateRows(w domain.Workload, g labelGate, labels map[string]
 			join += " == 1"
 		}
 		candidate.add(domain.Pass, join, link)
-		candidate.and(selectorResult(g.selector, row, true, pod))
+		candidate.and(selectorResult(g.selector, row, true, pod, e.LabelMappings))
 		if candidate.status == domain.Pass {
 			return candidate
 		}
 		best.alternative(candidate)
 	}
 	if best.status == "" {
-		return g.unavailable(pod, "no matching series for "+identity)
+		return g.unavailable(pod, "no matching series for "+identity, e.LabelMappings)
 	}
 	return best
 }

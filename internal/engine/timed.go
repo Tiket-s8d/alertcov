@@ -11,13 +11,12 @@ import (
 
 // Timed conditions require the matching transformation as well as the threshold.
 // A lifetime restart count or a bare Unix timestamp cannot establish coverage.
-func analyzeTimedMetric(operand metricsql.Expr, condition domain.Condition, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
+func analyzeNumericMetric(operand metricsql.Expr, condition domain.Condition, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
 	if condition != semantic.Condition {
 		return semanticAnalysis{}, fmt.Errorf("comparison %s %g does not match %s %g for %s", condition.Operator, condition.Value, semantic.Condition.Operator, semantic.Condition.Value, semantic.Mode)
 	}
-	if semantic.Mode != "terminating" {
-		// Follow aggregations and recording rules down to the operation on
-		// the original counter. A raw selector cannot satisfy this check.
+	if semantic.Mode != "age" {
+		// Follow aggregations and recording rules to the configured source.
 		return traceMetric(operand, semantic, recordings, stack)
 	}
 	source := ageSource(operand)
@@ -27,15 +26,22 @@ func analyzeTimedMetric(operand metricsql.Expr, condition domain.Condition, sema
 	return traceSelector(source, semantic, recordings, stack)
 }
 
-func traceCounter(fn *metricsql.FuncExpr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
+func traceRangeFunction(fn *metricsql.FuncExpr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
 	if fn.Name != semantic.Mode || len(fn.Args) != 1 {
-		return semanticAnalysis{}, fmt.Errorf("found %s, expected %s over %s", fn.Name, semantic.Mode, semantic.Window)
+		return semanticAnalysis{}, fmt.Errorf("found %s, expected %s over %s", fn.Name, semantic.Mode, semantic.WindowDescription())
 	}
 	rollup, ok := fn.Args[0].(*metricsql.RollupExpr)
-	window, err := time.ParseDuration(semantic.Window)
-	if !ok || err != nil || window <= 0 || rollup.Window == nil || rollup.Window.Duration(0) != window.Milliseconds() ||
-		rollup.Offset != nil || rollup.At != nil || rollup.ForSubquery() {
-		return semanticAnalysis{}, fmt.Errorf("%s: expected a fixed %s window of %s without offset, @ or subquery", fn.AppendString(nil), semantic.Mode, semantic.Window)
+	if !ok || rollup.Window == nil || rollup.Offset != nil || rollup.At != nil || rollup.ForSubquery() {
+		return semanticAnalysis{}, fmt.Errorf("%s: expected fixed window without offset, @ or subquery", fn.AppendString(nil))
+	}
+	maximum, err := time.ParseDuration(semantic.Window)
+	minimum := maximum
+	if err == nil && semantic.MinWindow != "" {
+		minimum, err = time.ParseDuration(semantic.MinWindow)
+	}
+	ms := rollup.Window.Duration(0)
+	if err != nil || minimum <= 0 || ms < minimum.Milliseconds() || ms > maximum.Milliseconds() {
+		return semanticAnalysis{}, fmt.Errorf("%s: expected window %s", fn.AppendString(nil), semantic.WindowDescription())
 	}
 	source, ok := rollup.Expr.(*metricsql.MetricExpr)
 	if !ok || !isDirectSource(source, semantic.Metric) {
@@ -57,39 +63,38 @@ func ageSource(expr metricsql.Expr) *metricsql.MetricExpr {
 	return source
 }
 
-const terminationTimestamp = "kube_pod_container_status_last_terminated_timestamp"
-
-func analyzeRecentOOM(b *metricsql.BinaryOpExpr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
+func analyzeTimestampJoin(b *metricsql.BinaryOpExpr, semantic domain.SemanticSpec, recordings recordingIndex, stack map[string]bool) (semanticAnalysis, error) {
+	req := semantic.Requires
 	keys := b.GroupModifier.Args
-	if len(keys) != 3 || !slices.Contains(keys, "namespace") || !slices.Contains(keys, "pod") || !slices.Contains(keys, "container") ||
+	if b.GroupModifier.Op != "on" || len(keys) != len(req.On) || slices.ContainsFunc(req.On, func(key string) bool { return !slices.Contains(keys, key) }) ||
 		b.JoinModifier.Op != "" || b.FillLeft != nil || b.FillRight != nil {
-		return semanticAnalysis{}, fmt.Errorf("OOM timestamp must match on namespace, pod and container")
+		return semanticAnalysis{}, fmt.Errorf("%s must match on %v", req.Metric, req.On)
 	}
 	timing, ok := b.Right.(*metricsql.BinaryOpExpr)
 	if !ok {
-		return semanticAnalysis{}, fmt.Errorf("expected a recent termination age comparison")
+		return semanticAnalysis{}, fmt.Errorf("expected an age comparison for %s", req.Metric)
 	}
 	operand, condition, err := comparison(timing)
 	if err != nil {
 		return semanticAnalysis{}, err
 	}
-	window, err := time.ParseDuration(semantic.Window)
+	window, err := time.ParseDuration(req.MaxAge)
 	if err != nil || window <= 0 || condition.Operator != "<" || condition.Value != window.Seconds() {
-		return semanticAnalysis{}, fmt.Errorf("expected a termination age below %s", semantic.Window)
+		return semanticAnalysis{}, fmt.Errorf("expected age below %s", req.MaxAge)
 	}
 	ts := ageSource(operand)
-	if ts == nil || !isDirectSource(ts, terminationTimestamp) || len(recordings[terminationTimestamp]) != 0 || len(ts.LabelFilterss) != 1 {
-		return semanticAnalysis{}, fmt.Errorf("expected time() minus %s", terminationTimestamp)
+	if ts == nil || !isDirectSource(ts, req.Metric) || len(recordings[req.Metric]) != 0 || len(ts.LabelFilterss) != 1 {
+		return semanticAnalysis{}, fmt.Errorf("expected time() minus %s", req.Metric)
 	}
-	// Last-terminated reason is a binary gauge. The matching timestamp is
-	// independent, so only filters on the join keys can be pushed back.
-	semantic.Mode = "binary"
+	semantic.Requires = nil
 	result, err := analyzeCondition(b.Left, semantic, recordings, stack)
 	if err != nil {
 		return result, err
 	}
-	if result.preservedLabels != nil && !result.preservedLabels["container"] {
-		return semanticAnalysis{}, fmt.Errorf("OOM reason aggregation dropped container")
+	for _, key := range keys {
+		if result.preservedLabels != nil && !result.preservedLabels[key] {
+			return semanticAnalysis{}, fmt.Errorf("aggregation dropped timestamp join key %s", key)
+		}
 	}
 	selector := &metricsql.MetricExpr{}
 	for _, group := range result.selector.LabelFilterss {

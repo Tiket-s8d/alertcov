@@ -1,0 +1,17 @@
+expr: |
+  increase(container_oom_events_total{container!="", container!="POD"}[7m]) > 0
+  and on (instance) node_labels{owner="team"}
+step: 1m
+healthy:
+  - metric: container_oom_events_total
+    labels: &container {namespace: test, pod: worker-1, container: worker, instance: "10.0.0.2:10250"}
+    values: [2, 2, 2, 2, 2, 2, 2, 2]
+  - &gate
+    metric: node_labels
+    labels: {instance: "10.0.0.2:10250", owner: team}
+    values: [1, 1, 1, 1, 1, 1, 1, 1]
+failure:
+  - metric: container_oom_events_total
+    labels: *container
+    values: [2, 2, 2, 2, 2, 2, 3, 3]
+  - *gate
