@@ -113,15 +113,14 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("load vmalert inventory: %w", err)
 	}
-	cache := provider.NewQueryCache(provider.HTTP{Base: *vm, Token: os.Getenv("ALERTCOV_VM_TOKEN")})
-	e := engine.Engine{Metrics: cache, ClusterLabel: *clusterLabel, Now: time.Now()}
-	e.PreparePodBatches(workloads)
+	metrics := provider.HTTP{Base: *vm, Token: os.Getenv("ALERTCOV_VM_TOKEN")}
 	if *stats {
+		metrics.Stats = &provider.QueryStats{}
 		defer func() {
-			counts := cache.Stats()
-			fmt.Fprintf(stderr, "workloads=%d rules=%d vm_requests=%d cache_hits=%d vm_errors=%d duration=%s\n", len(workloads), len(rules), counts.Requests, counts.CacheHits, counts.Errors, time.Since(started).Round(time.Millisecond))
+			fmt.Fprintf(stderr, "workloads=%d rules=%d vm_requests=%d vm_errors=%d duration=%s\n", len(workloads), len(rules), metrics.Stats.Requests.Load(), metrics.Stats.Errors.Load(), time.Since(started).Round(time.Millisecond))
 		}()
 	}
+	e := engine.Engine{Metrics: metrics, ClusterLabel: *clusterLabel, Now: time.Now()}
 	matches := make(map[string][]engine.MatchedAlert, len(rules))
 	for _, r := range rules {
 		matches[r.ID] = engine.MatchAlerts(r, inventory.Alerts, inventory.Recordings...)

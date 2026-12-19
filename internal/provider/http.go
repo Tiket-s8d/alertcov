@@ -10,7 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"alertcov/internal/domain"
@@ -20,6 +20,7 @@ type HTTP struct {
 	Base   string
 	Token  string
 	Client *http.Client
+	Stats  *QueryStats
 }
 
 func (h HTTP) get(ctx context.Context, path string, params url.Values, target any) error {
@@ -127,7 +128,18 @@ func (h HTTP) Inventory(ctx context.Context) (domain.Inventory, error) {
 }
 
 // QueryLabels only uses current metric series to resolve selector labels.
-func (h HTTP) QueryLabels(ctx context.Context, query string, now time.Time) ([]map[string]string, error) {
+func (h HTTP) QueryLabels(ctx context.Context, query string, now time.Time) (rows []map[string]string, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if h.Stats != nil {
+		h.Stats.Requests.Add(1)
+		defer func() {
+			if err != nil {
+				h.Stats.Errors.Add(1)
+			}
+		}()
+	}
 	var response struct {
 		Status    string
 		IsPartial bool `json:"isPartial"`
@@ -140,7 +152,7 @@ func (h HTTP) QueryLabels(ctx context.Context, query string, now time.Time) ([]m
 			}
 		}
 	}
-	params := url.Values{"query": {query}, "time": {now.Format(time.RFC3339Nano)}}
+	params := url.Values{"query": {query}, "time": {now.Format(time.RFC3339Nano)}, "nocache": {"1"}}
 	if err := h.get(ctx, "/api/v1/query", params, &response); err != nil {
 		return nil, err
 	}
@@ -164,67 +176,6 @@ func (h HTTP) QueryLabels(ctx context.Context, query string, now time.Time) ([]m
 }
 
 type QueryStats struct {
-	Requests, CacheHits, Errors int64
-}
-
-type queryKey struct {
-	expr string
-	at   time.Time
-}
-
-type queryResult struct {
-	ready chan struct{}
-	rows  []map[string]string
-	err   error
-}
-
-// QueryCache belongs to one audit and datasource. Callers share immutable
-// label sets and a common audit context. Failed queries may be retried.
-type QueryCache struct {
-	source  HTTP
-	mu      sync.Mutex
-	entries map[queryKey]*queryResult
-	stats   QueryStats
-}
-
-func NewQueryCache(source HTTP) *QueryCache {
-	return &QueryCache{source: source, entries: make(map[queryKey]*queryResult)}
-}
-
-func (c *QueryCache) Stats() QueryStats {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.stats
-}
-
-func (c *QueryCache) QueryLabels(ctx context.Context, query string, now time.Time) ([]map[string]string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	key := queryKey{query, now.UTC()}
-	c.mu.Lock()
-	if result := c.entries[key]; result != nil {
-		c.stats.CacheHits++
-		c.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-result.ready:
-			return result.rows, result.err
-		}
-	}
-	result := &queryResult{ready: make(chan struct{})}
-	c.entries[key] = result
-	c.stats.Requests++
-	c.mu.Unlock()
-
-	result.rows, result.err = c.source.QueryLabels(ctx, query, now)
-	c.mu.Lock()
-	if result.err != nil {
-		c.stats.Errors++
-		delete(c.entries, key)
-	}
-	close(result.ready)
-	c.mu.Unlock()
-	return result.rows, result.err
+	Requests atomic.Int64
+	Errors   atomic.Int64
 }

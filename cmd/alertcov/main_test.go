@@ -128,7 +128,7 @@ func TestAuditEndToEnd(t *testing.T) {
 	if len(fullReports) != 2 || fullReports[0].Workload.Name != "payment" || len(fullReports[0].Scenarios) != 11 ||
 		len(fullReports[0].Workload.FailedPods) != 1 || len(fullReports[0].Workload.DeletingPods) != 1 ||
 		fullReports[0].Coverage.Skipped != 0 || fullReports[1].Coverage.Skipped != 1 ||
-		!strings.Contains(stderr.String(), "vm_requests=2 cache_hits=2") {
+		!strings.Contains(stderr.String(), "vm_requests=4 vm_errors=0") {
 		t.Fatalf("unexpected full results: %s %s", stderr.String(), stdout.String())
 	}
 	multiple.Store(false)

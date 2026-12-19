@@ -55,63 +55,35 @@ func analyzeLabelAnd(b *metricsql.BinaryOpExpr, semantic domain.SemanticSpec, re
 	return result, nil
 }
 
-// PreparePodBatches shares bounded queries across workloads in a namespace.
-// Build the index once before starting workers. Only matching gates issue reads.
-func (e *Engine) PreparePodBatches(workloads []domain.Workload) {
-	names := map[string][]string{}
-	for _, w := range workloads {
-		for _, c := range w.Containers {
-			names[w.Namespace] = append(names[w.Namespace], c.Pod)
-		}
-		names[w.Namespace] = append(names[w.Namespace], w.FailedPods...)
-		names[w.Namespace] = append(names[w.Namespace], w.DeletingPods...)
-	}
-	e.podBatches = make(map[string]string)
-	for ns, pods := range names {
-		sort.Strings(pods)
-		pods = slices.Compact(pods)
-		for len(pods) > 0 {
-			size := 0
-			var patterns []string
-			for _, pod := range pods {
-				if size >= 3000 || len(patterns) >= 64 {
-					break
-				}
-				pattern := regexp.QuoteMeta(pod)
-				size += len(pattern) + 1
-				patterns = append(patterns, pattern)
-			}
-			batch := strings.Join(patterns, "|")
-			for _, pod := range pods[:len(patterns)] {
-				e.podBatches[ns+"/"+pod] = batch
-			}
-			pods = pods[len(patterns):]
-		}
-	}
-}
-
 func (e Engine) applyPodLabelGate(ctx context.Context, w domain.Workload, gate podLabelGate, result []domain.Status) string {
-	pods := map[string]bool{}
+	var pods []string
 	for i, c := range w.Containers {
 		if result[i] != domain.Fail {
-			pods[c.Pod] = true
+			pods = append(pods, c.Pod)
 		}
 	}
 	if len(pods) == 0 {
 		return "pod-label matching: no eligible pods"
 	}
-	batches := map[string][]string{}
-	for pod := range pods {
-		pattern := e.podBatches[w.Namespace+"/"+pod]
-		if pattern == "" {
-			pattern = regexp.QuoteMeta(pod)
-		}
-		batches[pattern] = append(batches[pattern], pod)
-	}
+	sort.Strings(pods)
+	pods = slices.Compact(pods)
 	matching := make(map[string]domain.Status, len(pods))
 	counts := map[domain.Status]int{}
 	var queryErr error
-	for pattern, batch := range batches {
+	for len(pods) > 0 {
+		size := 0
+		var patterns []string
+		for _, pod := range pods {
+			if size >= 3000 || len(patterns) >= 64 {
+				break
+			}
+			pattern := regexp.QuoteMeta(pod)
+			size += len(pattern) + 1
+			patterns = append(patterns, pattern)
+		}
+		pattern := strings.Join(patterns, "|")
+		batch := pods[:len(patterns)]
+		pods = pods[len(patterns):]
 		query := "kube_pod_labels{pod=~" + strconv.Quote(pattern)
 		if gate.matchNamespace {
 			query += ",namespace=" + strconv.Quote(w.Namespace)

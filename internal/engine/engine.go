@@ -19,7 +19,6 @@ type MetricReader interface {
 }
 
 type Engine struct {
-	podBatches   map[string]string
 	Metrics      MetricReader
 	ClusterLabel string
 	Now          time.Time

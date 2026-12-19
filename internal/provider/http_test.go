@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -74,61 +73,34 @@ func TestQueryLabelsRejectsPartialOrInvalidSamples(t *testing.T) {
 	}
 }
 
-func TestQueryCache(t *testing.T) {
+func TestQueryLabelsAlwaysReadsFreshData(t *testing.T) {
 	var calls atomic.Int64
-	entered, release := make(chan struct{}), make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "GET" || r.URL.Path != "/tenant/api/v1/query" || r.URL.Query().Get("time") == "" {
+		q := r.URL.Query()
+		if r.Method != "GET" || r.URL.Path != "/tenant/api/v1/query" || q.Get("time") == "" || q.Get("nocache") != "1" || q.Get("query") != "up" {
 			t.Error("unexpected VM request")
 		}
-		switch calls.Add(1) {
-		case 1:
+		n := calls.Add(1)
+		if n == 1 {
 			http.Error(w, "unavailable", 503)
 			return
-		case 2:
-			close(entered)
-			<-release
 		}
-		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"pod":"p"},"value":[1,"1"]}]}}`)
+		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"pod":"p%d"},"value":[1,"1"]}]}}`, n)
 	}))
 	defer server.Close()
-	cache := NewQueryCache(HTTP{Base: server.URL + "/tenant/"})
+	stats := &QueryStats{}
+	vm := HTTP{Base: server.URL + "/tenant/", Stats: stats}
 	now := time.Now()
-	if _, err := cache.QueryLabels(t.Context(), "up", now); err == nil {
+	if _, err := vm.QueryLabels(t.Context(), "up", now); err == nil {
 		t.Fatal("expected HTTP error")
 	}
-	done := make(chan error, 2)
-	query := func() {
-		rows, err := cache.QueryLabels(t.Context(), "up", now)
-		if err == nil && (len(rows) != 1 || rows[0]["pod"] != "p") {
-			err = fmt.Errorf("bad result: %v", rows)
-		}
-		done <- err
-	}
-	go query()
-	<-entered
-	go query()
-	deadline := time.Now().Add(time.Second)
-	for cache.Stats().CacheHits == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	close(release)
-	for range 2 {
-		if err := <-done; err != nil {
-			t.Fatal(err)
+	for _, want := range []string{"p2", "p3"} {
+		rows, err := vm.QueryLabels(t.Context(), "up", now)
+		if err != nil || len(rows) != 1 || rows[0]["pod"] != want {
+			t.Fatalf("expected %s, got %v, %v", want, rows, err)
 		}
 	}
-	for _, key := range []queryKey{{"up", now.UTC()}, {"up", now.Add(time.Second)}, {"down", now}} {
-		if _, err := cache.QueryLabels(t.Context(), key.expr, key.at); err != nil {
-			t.Fatal(err)
-		}
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := cache.QueryLabels(ctx, "up", now); err != context.Canceled {
-		t.Fatal(err)
-	}
-	if got := cache.Stats(); got != (QueryStats{Requests: 4, CacheHits: 2, Errors: 1}) || calls.Load() != 4 {
-		t.Fatalf("unexpected stats %+v, requests %d", got, calls.Load())
+	if stats.Requests.Load() != 3 || stats.Errors.Load() != 1 || calls.Load() != 3 {
+		t.Fatalf("requests %d, errors %d, calls %d", stats.Requests.Load(), stats.Errors.Load(), calls.Load())
 	}
 }
