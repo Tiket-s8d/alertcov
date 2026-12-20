@@ -144,6 +144,9 @@ func (b branch) compile() ([]domain.SemanticSpec, error) {
 	}
 	if b.Requires != nil {
 		req := b.Requires
+		if name := req.AlternativeCounter; name != "" && (!metricName.MatchString(name) || name == req.Metric || name == b.Metric) {
+			return nil, fmt.Errorf("requires.alternative_counter needs a distinct metric name")
+		}
 		age, err := time.ParseDuration(req.MaxAge)
 		if !metricName.MatchString(req.Metric) || age < time.Second || err != nil || len(req.On) == 0 {
 			return nil, fmt.Errorf("requires needs metric, max_age >= 1s and nonempty on")

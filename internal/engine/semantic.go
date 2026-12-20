@@ -12,6 +12,7 @@ import (
 )
 
 type semanticAnalysis struct {
+	counterJoin     bool
 	selector        *metricsql.MetricExpr
 	preservedLabels map[string]bool // nil means source labels are retained
 	mayExceedOne    bool
@@ -116,6 +117,13 @@ func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordi
 		return semanticAnalysis{}, fmt.Errorf("unsupported alert condition")
 	}
 	if b.Op == "and" {
+		if req := semantic.Requires; req != nil && req.AlternativeCounter != "" {
+			for _, side := range []metricsql.Expr{b.Left, b.Right} {
+				if cmp, ok := side.(*metricsql.BinaryOpExpr); ok && metricsql.IsBinaryOpCmp(cmp.Op) && containsSource(side, domain.SemanticSpec{Metric: req.AlternativeCounter}, nil, map[string]bool{}) && !containsSource(side, semantic, recordings, map[string]bool{}) {
+					return analyzeCounterJoin(b, cmp, semantic, recordings, stack)
+				}
+			}
+		}
 		if req := semantic.Requires; req != nil && containsSource(b.Right, domain.SemanticSpec{Metric: req.Metric}, nil, map[string]bool{}) {
 			return analyzeTimestampJoin(b, semantic, recordings, stack)
 		}

@@ -73,9 +73,10 @@ type BehaviorSpec struct {
 }
 
 type TimestampRequirement struct {
-	Metric string   `yaml:"metric" json:"metric"`
-	MaxAge string   `yaml:"max_age" json:"max_age"`
-	On     []string `yaml:"on" json:"on"`
+	AlternativeCounter string   `yaml:"alternative_counter,omitempty" json:"alternative_counter,omitempty"`
+	Metric             string   `yaml:"metric" json:"metric"`
+	MaxAge             string   `yaml:"max_age" json:"max_age"`
+	On                 []string `yaml:"on" json:"on"`
 }
 
 func (s SemanticSpec) WindowDescription() string {

@@ -252,6 +252,22 @@ detect:
 
 Симуляция оценивает последнюю точку. Поддерживаются селекторы, сравнения со скаляром, `increase`, `rate`, `min_over_time`, `max_over_time`, `avg_over_time`, `sum_over_time`, `sum`, `max` и `and on(...)`. Рост счётчика учитывает сбросы без экстраполяции. Длительность `for`, цепочки recording rules, реальные Scope и Health в симуляции не проверяются. Сам `audit` сохраняет прежний расчёт покрытия.
 
+### OOMKilled после рестарта
+
+В `requires.alternative_counter` можно указать счётчик, прирост которого подтверждает недавнее событие за окно `max_age`. Обе части должны сохранить ключи `requires.on`. Для OOMKilled поддерживается, например, такое выражение.
+
+```promql
+sum by (namespace, pod, container) (
+  increase(kube_pod_container_status_restarts_total[15m])
+) > 0
+and on (namespace, pod, container)
+(max by (namespace, pod, container) (
+  kube_pod_container_status_last_terminated_reason{reason="OOMKilled"}
+) == 1)
+```
+
+Тест `ordinary_restart` дополнительно моделирует рестарт с причиной `Error` и проверяет, что алерт на OOM не срабатывает.
+
 ### Примеры распознаваемых выражений
 
 Анализатор сверяет операцию, порог и длительность окна с каждым вариантом правила. Для `increase` и `rate` он также раскрывает recording rules, которые вычисляют прирост или скорость по исходному счётчику. Полный профиль распознаёт следующие формы выражений.

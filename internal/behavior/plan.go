@@ -98,6 +98,10 @@ func buildPlan(r Request) (plan, error) {
 	neighborStart := recovered + a.Interval
 	neighborCheck := neighborStart + (fire - start)
 	last := neighborCheck
+	ordinaryRestart := r.Spec.Requires != nil && r.Spec.Requires.AlternativeCounter != "" && b.Kind == "binary"
+	if ordinaryRestart {
+		last += a.Interval + fire - start
+	}
 	// With a multi-event threshold, also reject alerts firing on one
 	// fewer event. Use another target event after the isolation check.
 	belowThreshold := b.Kind == "counter" && b.Failure > 1 && b.Failure == math.Trunc(b.Failure)
@@ -123,6 +127,30 @@ func buildPlan(r Request) (plan, error) {
 			values[i] = v
 		}
 		inputs[0].Values = strings.Join(values, " ")
+	}
+	if ordinaryRestart {
+		// Simulate another termination on the target, now with a different
+		// reason. The timestamp and restart count must both advance.
+		at := neighborCheck + a.Interval
+		for i, s := range inputs {
+			metric, _, _ := strings.Cut(s.Series, "{")
+			value := "0"
+			switch metric {
+			case r.Spec.Requires.AlternativeCounter:
+				value = "4"
+			case r.Spec.Requires.Metric:
+				value = strconv.FormatInt(epoch+int64(at/time.Second), 10)
+			case r.Spec.Metric:
+				if i != 0 {
+					value = "1"
+				}
+			}
+			values := strings.Fields(s.Values)
+			for j := int(at / step); j < len(values); j++ {
+				values[j] = value
+			}
+			inputs[i].Values = strings.Join(values, " ")
+		}
 	}
 	peer := maps.Clone(r.Labels)
 	peer["pod"] += "-neighbor"
@@ -162,12 +190,15 @@ func buildPlan(r Request) (plan, error) {
 	if belowThreshold {
 		p.cases = append(p.cases, checkpoint{"below_threshold", "inactive", last})
 	}
+	if ordinaryRestart {
+		p.cases = append(p.cases, checkpoint{"ordinary_restart", "inactive", last})
+	}
 	// Query the real firing state, preserving the original alert's identity
 	// over time. No rewriting its expression or synthesizing a PASS from AST.
 	var assertions []any
 	for _, c := range p.cases {
 		selector := "alertname=" + strconv.Quote(a.Name) + `,alertstate="firing"`
-		if c.name == "failure" || c.name == "neighbor" || c.name == "below_threshold" {
+		if c.name != "healthy" && c.name != "recovery" {
 			selector += ",namespace=" + strconv.Quote(r.Labels["namespace"]) + ",pod=" + strconv.Quote(r.Labels["pod"])
 		}
 		signal := "ALERTS{" + selector + "}"

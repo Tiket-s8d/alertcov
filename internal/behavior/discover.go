@@ -154,11 +154,11 @@ func Discover(alert domain.Alert, recordings []domain.Alert, spec domain.Semanti
 			switch {
 			case n == "":
 				walkErr = fmt.Errorf("selector %s lacks a single exact metric name", m.AppendString(nil))
-			case len(index[n]) != 0 && (n == spec.Metric || spec.Requires != nil && n == spec.Requires.Metric):
+			case len(index[n]) != 0 && (n == spec.Metric || spec.Requires != nil && (n == spec.Requires.Metric || n == spec.Requires.AlternativeCounter)):
 				walkErr = fmt.Errorf("ambiguous input %q also has a recording rule", n)
 			case n == spec.Metric:
 				out.Sources = append(out.Sources, m)
-			case spec.Requires != nil && n == spec.Requires.Metric:
+			case spec.Requires != nil && (n == spec.Requires.Metric || n == spec.Requires.AlternativeCounter):
 				return
 			case len(index[n]) > 0:
 				if len(index[n]) != 1 {

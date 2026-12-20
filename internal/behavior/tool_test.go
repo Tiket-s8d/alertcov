@@ -80,6 +80,8 @@ func TestRealTool(t *testing.T) {
 		{`rate(container_oom_events_total[5m]) * 60 > 0 and on(instance) node_labels{owner="team"}`, 1, domain.Pass},
 		{`increase(container_oom_events_total[5m]) > 1`, 1, domain.Fail},
 		{`container_oom_events_total > 0`, 1, domain.Fail},
+		{`sum by(namespace,pod,container)(increase(kube_pod_container_status_restarts_total[15m])) > 0 and on(namespace,pod,container) (max by(namespace,pod,container)(kube_pod_container_status_last_terminated_reason{reason="OOMKilled"}) == 1)`, 0, domain.Pass},
+		{`increase(kube_pod_container_status_restarts_total[15m]) > 0 and on(namespace,pod,container) (kube_pod_container_status_last_terminated_reason > 0)`, 0, domain.Fail},
 		{`kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} > 0 and on(namespace,pod,container) (time() - kube_pod_container_status_last_terminated_timestamp < 900)`, 0, domain.Pass},
 		{`kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} > 0`, 0, domain.Fail},
 	} {

@@ -160,7 +160,7 @@ func Inputs(s domain.SemanticSpec, labels map[string]string, startUnix int64, st
 		v := make([]string, count)
 		for i := range v {
 			v[i] = "0"
-			if i < healthySteps || i >= healthySteps+failureSteps {
+			if b.Kind == "binary" && vals[i] == "0" || b.Kind != "binary" && (i < healthySteps || i >= healthySteps+failureSteps) {
 				v[i] = "1"
 			}
 		}
@@ -199,6 +199,19 @@ func Inputs(s domain.SemanticSpec, labels map[string]string, startUnix int64, st
 			}
 		}
 		result = append(result, Series{n, strings.Join(v, " ")})
+		if req.AlternativeCounter != "" {
+			counterName, err := seriesName(req.AlternativeCounter, joinLabels)
+			if err != nil {
+				return nil, err
+			}
+			for i := range v {
+				v[i] = "2"
+				if i >= healthySteps {
+					v[i] = "3"
+				}
+			}
+			result = append(result, Series{counterName, strings.Join(v, " ")})
+		}
 	}
 
 	return result, nil

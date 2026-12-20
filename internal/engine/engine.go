@@ -127,7 +127,11 @@ func (a MatchedAlert) existenceCheck() domain.Check {
 		signal = "time() - " + spec.Metric
 	}
 	if spec.Requires != nil {
-		signal += fmt.Sprintf(" with %s age < %s", spec.Requires.Metric, spec.Requires.MaxAge)
+		if a.analysis.counterJoin {
+			signal += fmt.Sprintf(" with increase(%s[%s]) > 0", spec.Requires.AlternativeCounter, spec.Requires.MaxAge)
+		} else {
+			signal += fmt.Sprintf(" with %s age < %s", spec.Requires.Metric, spec.Requires.MaxAge)
+		}
 	}
 	reason := fmt.Sprintf("loaded alert matched by %s (criterion: %s %s %g)", a.method, signal, spec.Condition.Operator, spec.Condition.Value)
 	return domain.Check{Type: domain.Exists, Status: domain.Pass, Reason: reason}
