@@ -81,7 +81,7 @@ func validate(id string, r domain.Rule) error {
 	if r.Scope.Include != "" && (r.Scope.Resource != "pod" || (r.Scope.Include != "failed" && r.Scope.Include != "deleting")) {
 		return fmt.Errorf("%s: invalid scope.include", id)
 	}
-	if r.Semantic == nil && id != "kubernetes.crashloop" {
+	if r.Semantic == nil && r.SemanticDefinition().Metric == "" {
 		return fmt.Errorf("%s: semantic definition required", id)
 	}
 	for _, sem := range r.SemanticDefinitions() {
@@ -134,7 +134,15 @@ func validateSemantic(s domain.SemanticSpec) error {
 		}
 		seen[reason] = true
 	}
-	if s.Mode == "recent_oom" || s.Mode == "increase" || s.Mode == "rate" || s.MinWindow != "" {
+	var err error
+	s, err = domain.NormalizeLegacy(s)
+	if err != nil {
+		return err
+	}
+	if err = validateDependencies(s); err != nil {
+		return err
+	}
+	if s.Mode == "increase" || s.Mode == "rate" || s.MinWindow != "" {
 		window, err := time.ParseDuration(s.Window)
 		if err != nil || window < time.Second {
 			return fmt.Errorf("positive window of at least 1s required")
@@ -153,17 +161,12 @@ func validateSemantic(s domain.SemanticSpec) error {
 		return validateComparison(c)
 	}
 	switch s.Mode {
-	case "recent_oom":
-		if s.Labels["reason"] != "OOMKilled" {
-			return fmt.Errorf("recent_oom requires reason OOMKilled")
-		}
-		fallthrough
 	case "", "binary":
 		if c.Matches(0) || !c.Matches(1) {
 			return fmt.Errorf("condition must detect 1 and reject 0")
 		}
-	case "increase", "rate", "terminating":
-		if s.Mode != "terminating" && c.Operator == ">" && c.Value == 0 {
+	case "increase", "rate":
+		if c.Operator == ">" && c.Value == 0 {
 			return nil
 		}
 		if (c.Operator != ">" && c.Operator != ">=") || c.Value <= 0 {

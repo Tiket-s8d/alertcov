@@ -41,7 +41,7 @@ func analyzeLabelAnd(b *metricsql.BinaryOpExpr, semantic domain.SemanticSpec, re
 		}
 	}
 	// Keep the batched query for the common kube-state-metrics filter.
-	if gate.metric == "kube_pod_labels" && gate.requireOne && slices.Contains(keys, "pod") &&
+	if domain.LabelMetricFor(gate.metric).Batch && gate.requireOne && slices.Contains(keys, "pod") &&
 		(len(keys) == 1 || len(keys) == 2 && slices.Contains(keys, "namespace")) {
 		result.podLabelGates = append(result.podLabelGates, gate)
 	} else {
@@ -74,7 +74,7 @@ func (e Engine) applyPodLabelGate(ctx context.Context, w domain.Workload, gate l
 		pattern := strings.Join(patterns, "|")
 		batch := pods[:len(patterns)]
 		pods = pods[len(patterns):]
-		query := "kube_pod_labels{pod=~" + strconv.Quote(pattern)
+		query := gate.metric + "{pod=~" + strconv.Quote(pattern)
 		if slices.Contains(gate.keys, "namespace") {
 			query += ",namespace=" + strconv.Quote(w.Namespace)
 		}

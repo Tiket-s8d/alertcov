@@ -4,20 +4,55 @@ severity: critical
 detect:
   any_of:
     - metric: kube_pod_container_status_last_terminated_reason
-      behavior: {kind: binary, healthy: 1, failure: 1, recovery: 20m}
+      behavior:
+        phases:
+          - {name: healthy, after: 16m, expect: inactive, scope: all}
+          - {name: failure, after: for, expect: firing}
+          - {name: recovery, after: 20m, expect: inactive, scope: all, keep_firing: true}
+          - {name: neighbor, after: for, expect: inactive}
+          - {name: ordinary_restart, after: for, expect: inactive}
+        series:
+          - values: [1, 1, 1, 1, 0]
+            peer_values: [1, 1, 1, 1, 1]
+          - values: [0, 0, 0, 0, 1]
+            labels: {reason: Error}
+            peer_values: [0, 0, 0, 0, 0]
+          - metric: kube_pod_container_status_last_terminated_timestamp
+            values: [start-901s, start, hold, hold, start]
+            peer_values: [start-901s, start-901s, start-901s, start, hold]
+          - metric: kube_pod_container_status_restarts_total
+            values: [2, 3, hold, hold, 4]
+            peer_values: [2, 2, 2, 3, hold]
       labels:
         reason: OOMKilled
       healthy_labels: {reason: Error}
       condition:
         operator: ">"
         value: 0
-      requires:
-        metric: kube_pod_container_status_last_terminated_timestamp
-        alternative_counter: kube_pod_container_status_restarts_total
-        max_age: 15m
-        on: [namespace, pod, container]
+      dependencies:
+        - on: [namespace, pod, container]
+          any_of:
+            - metric: kube_pod_container_status_last_terminated_timestamp
+              function: age
+              condition: {operator: "<", value: 900}
+            - metric: kube_pod_container_status_restarts_total
+              function: increase
+              window: 15m
+              condition: {operator: ">", value: 0}
+            - metric: kube_pod_container_status_restarts_total
+              function: increase
+              window: 15m
+              condition: {operator: ">=", value: 1}
     - metric: container_oom_events_total
-      behavior: {kind: counter, healthy: 2, failure: 1, recovery: 20m}
+      behavior:
+        phases:
+          - {name: healthy, after: 16m, expect: inactive, scope: all}
+          - {name: failure, after: for, expect: firing}
+          - {name: recovery, after: 20m, expect: inactive, scope: all, keep_firing: true}
+          - {name: neighbor, after: for, expect: inactive}
+        series:
+          - values: [2, 3, hold, hold]
+            peer_values: [2, 2, 2, 3]
       functions: {any_of: [increase, rate]}
       window: {min: 1m, max: 15m}
       condition: {detect_positive_delta: true}

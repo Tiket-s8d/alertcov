@@ -12,6 +12,8 @@ import (
 // ErrNotCandidate indicates that the alert has no path to the requested source.
 var ErrNotCandidate = errors.New("alert does not reference the requested metric")
 
+var ErrMissingDependency = errors.New("alert lacks required input")
+
 type Discovery struct {
 	Filters    []Gate
 	Recordings []domain.Alert
@@ -64,6 +66,23 @@ func datasourceOK(a domain.Alert) bool {
 // A gate is limited to a bare selector, or selector == 1, on the right of
 // "and on(...)". Other unknown inputs require their own recording rule.
 func Discover(alert domain.Alert, recordings []domain.Alert, spec domain.SemanticSpec) (Discovery, error) {
+	spec, err := domain.NormalizeLegacy(spec)
+	if err != nil {
+		return Discovery{}, err
+	}
+	inputs := map[string]bool{spec.Metric: true}
+	for _, d := range spec.Dependencies {
+		for _, s := range d.AnyOf {
+			inputs[s.Metric] = true
+		}
+	}
+	if spec.Behavior != nil {
+		for _, s := range spec.Behavior.Series {
+			if s.Metric != "" && s.Metric != "$source" {
+				inputs[s.Metric] = true
+			}
+		}
+	}
 	index := make(map[string][]domain.Alert)
 	for _, r := range recordings {
 		index[r.Name] = append(index[r.Name], r)
@@ -120,6 +139,7 @@ func Discover(alert domain.Alert, recordings []domain.Alert, spec domain.Semanti
 		return Discovery{}, fmt.Errorf("alert %q has unsupported datasource %q", alert.Name, alert.DatasourceType)
 	}
 	var out Discovery
+	used := map[string]bool{}
 	state := map[string]int{}
 	gates := map[string]bool{}
 	var walk func(metricsql.Expr) error
@@ -150,15 +170,16 @@ func Discover(alert domain.Alert, recordings []domain.Alert, spec domain.Semanti
 				return
 			}
 			n := selectorName(m)
+			used[n] = true
 			gate, isGate := gateNodes[m]
 			switch {
 			case n == "":
 				walkErr = fmt.Errorf("selector %s lacks a single exact metric name", m.AppendString(nil))
-			case len(index[n]) != 0 && (n == spec.Metric || spec.Requires != nil && (n == spec.Requires.Metric || n == spec.Requires.AlternativeCounter)):
+			case len(index[n]) != 0 && inputs[n]:
 				walkErr = fmt.Errorf("ambiguous input %q also has a recording rule", n)
 			case n == spec.Metric:
 				out.Sources = append(out.Sources, m)
-			case spec.Requires != nil && (n == spec.Requires.Metric || n == spec.Requires.AlternativeCounter):
+			case inputs[n]:
 				return
 			case len(index[n]) > 0:
 				if len(index[n]) != 1 {
@@ -203,6 +224,20 @@ func Discover(alert domain.Alert, recordings []domain.Alert, spec domain.Semanti
 	}
 	if err := walk(root); err != nil {
 		return Discovery{}, err
+	}
+	for i, group := range spec.Dependencies {
+		var names []string
+		found := false
+		for _, signal := range group.AnyOf {
+			if used[signal.Metric] {
+				found = true
+				break
+			}
+			names = append(names, signal.Metric)
+		}
+		if !found {
+			return out, fmt.Errorf("%w for dependencies[%d], expected one of %v", ErrMissingDependency, i, names)
+		}
 	}
 	return out, nil
 }

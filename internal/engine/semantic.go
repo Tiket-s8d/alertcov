@@ -12,7 +12,7 @@ import (
 )
 
 type semanticAnalysis struct {
-	counterJoin     bool
+	matchedSignals  []domain.DependencySignal
 	selector        *metricsql.MetricExpr
 	preservedLabels map[string]bool // nil means source labels are retained
 	mayExceedOne    bool
@@ -117,15 +117,74 @@ func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordi
 		return semanticAnalysis{}, fmt.Errorf("unsupported alert condition")
 	}
 	if b.Op == "and" {
-		if req := semantic.Requires; req != nil && req.AlternativeCounter != "" {
-			for _, side := range []metricsql.Expr{b.Left, b.Right} {
-				if cmp, ok := side.(*metricsql.BinaryOpExpr); ok && metricsql.IsBinaryOpCmp(cmp.Op) && containsSource(side, domain.SemanticSpec{Metric: req.AlternativeCounter}, nil, map[string]bool{}) && !containsSource(side, semantic, recordings, map[string]bool{}) {
-					return analyzeCounterJoin(b, cmp, semantic, recordings, stack)
+		// With the same match keys we can regroup set intersections. Keep
+		// the first term on the left because it supplies the result labels.
+		keys := b.GroupModifier.Args
+		sameJoin := func(e metricsql.Expr) bool {
+			child, ok := e.(*metricsql.BinaryOpExpr)
+			return ok && child.Op == "and" && matchingJoin(child, keys)
+		}
+		if matchingJoin(b, keys) && (sameJoin(b.Right) || (sameJoin(b.Left) && !containsSource(b.Left, semantic, recordings, map[string]bool{}))) {
+			terms := joinTerms(b, keys)
+			for i, primary := range terms {
+				if !containsSource(primary, semantic, recordings, map[string]bool{}) {
+					continue
+				}
+				joined := terms[0]
+				if i != 0 {
+					node := *b
+					node.Left, node.Right = joined, primary
+					joined = &node
+				}
+				for j := 1; j < len(terms); j++ {
+					if i == j {
+						continue
+					}
+					node := *b
+					node.Left, node.Right = joined, terms[j]
+					joined = &node
+				}
+				if result, err := analyzeCondition(joined, semantic, recordings, stack); err == nil {
+					return result, nil
 				}
 			}
+			return semanticAnalysis{}, fmt.Errorf("unsupported grouped dependency join")
 		}
-		if req := semantic.Requires; req != nil && containsSource(b.Right, domain.SemanticSpec{Metric: req.Metric}, nil, map[string]bool{}) {
-			return analyzeTimestampJoin(b, semantic, recordings, stack)
+		for i, dep := range semantic.Dependencies {
+			for _, signal := range dep.AnyOf {
+				if !matchingJoin(b, dep.On) {
+					continue
+				}
+				for _, sides := range [][2]metricsql.Expr{{b.Left, b.Right}, {b.Right, b.Left}} {
+					aux, err := analyzeDependency(sides[1], signal, recordings, stack)
+					if err != nil {
+						continue
+					}
+					remaining := semantic
+					remaining.Dependencies = slices.Delete(slices.Clone(semantic.Dependencies), i, i+1)
+					result, err := analyzeCondition(sides[0], remaining, recordings, stack)
+					if err != nil {
+						continue
+					}
+					if err := requireJoinKeys(result, dep.On); err != nil {
+						return semanticAnalysis{}, err
+					}
+					if err := requireJoinKeys(aux, dep.On); err != nil {
+						return semanticAnalysis{}, err
+					}
+					result, err = mergeJoinFilters(result, aux.selector, dep.On, signal.Labels)
+					if err != nil {
+						return result, err
+					}
+					// PromQL "and" preserves the labels of its left operand.
+					if sides[1] == b.Left {
+						result.preservedLabels = aux.preservedLabels
+					}
+					result.dependencies = append(result.dependencies, aux.dependencies...)
+					result.matchedSignals = append(result.matchedSignals, signal)
+					return result, nil
+				}
+			}
 		}
 		return analyzeLabelAnd(b, semantic, recordings, stack, true)
 	}
@@ -133,8 +192,8 @@ func analyzeCondition(expr metricsql.Expr, semantic domain.SemanticSpec, recordi
 	if err != nil {
 		return semanticAnalysis{}, err
 	}
-	if semantic.Requires != nil {
-		return semanticAnalysis{}, fmt.Errorf("missing age check for %s", semantic.Requires.Metric)
+	if len(semantic.Dependencies) != 0 {
+		return semanticAnalysis{}, fmt.Errorf("missing required dependency join")
 	}
 	if semantic.Mode != "" && semantic.Mode != "binary" {
 		result, err := analyzeNumericMetric(operand, condition, semantic, recordings, stack)
@@ -204,7 +263,7 @@ func comparison(b *metricsql.BinaryOpExpr) (metricsql.Expr, domain.Condition, er
 
 func supportedAggregation(node *metricsql.AggrFuncExpr) bool {
 	return (node.Name == "max" || node.Name == "sum") && len(node.Args) == 1 && node.Limit == 0 &&
-		node.Modifier.Op == "by" && slices.Contains(node.Modifier.Args, "namespace") && slices.Contains(node.Modifier.Args, "pod")
+		node.Modifier.Op == "by"
 }
 
 func (result *semanticAnalysis) applyAggregation(node *metricsql.AggrFuncExpr) {

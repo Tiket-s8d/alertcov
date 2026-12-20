@@ -4,7 +4,15 @@ severity: critical
 detect:
   any_of:
     - metric: kube_pod_deletion_timestamp
-      behavior: {kind: age, healthy: 899, failure: 901, recovery: 20m}
+      behavior:
+        phases:
+          - {name: healthy, after: 16m, expect: inactive, scope: all}
+          - {name: failure, after: for, expect: firing}
+          - {name: recovery, after: 20m, expect: inactive, scope: all, keep_firing: true}
+          - {name: neighbor, after: for, expect: inactive}
+        series:
+          - values: [now-899s, start-901s, stale, hold]
+            peer_values: [now-899s, now-899s, now-899s, start-901s]
       functions: {any_of: [age]}
       condition:
         operator: ">"

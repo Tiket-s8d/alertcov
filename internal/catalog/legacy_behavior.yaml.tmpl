@@ -1,0 +1,43 @@
+# This template is only used for the old kind/healthy/failure shorthand.
+# New policies specify phases and all inputs directly.
+{{- $counter := eq .Kind "counter" -}}
+{{- $extra := and .Requires .Requires.AlternativeCounter -}}
+{{- $boundary := and $counter (gt .Failure 1.0) (integer .Failure) -}}
+{{- $delay := or .Within "for" }}
+phases:
+  - {name: healthy, after: 16m, scope: all, expect: inactive}
+  - {name: failure, after: "{{$delay}}", within: {{if .Within}}true{{else}}false{{end}}, expect: firing}
+  - {name: recovery, after: "{{.Recovery}}", keep_firing: true, scope: all, expect: inactive}
+  - {name: neighbor, after: "{{$delay}}", within: {{if .Within}}true{{else}}false{{end}}, expect: inactive}
+{{- if $boundary}}
+  - {name: below_threshold, after: "{{$delay}}", expect: inactive}
+{{- end}}
+{{- if $extra}}
+  - {name: ordinary_restart, after: "{{$delay}}", expect: inactive}
+{{- end}}
+series:
+{{- if $counter}}
+  - values: [{{.Healthy}}, {{add .Healthy .Failure}}, hold, hold{{if $boundary}}, {{add (add .Healthy .Failure) (add .Failure -1.0)}}{{end}}]
+    peer_values: [{{.Healthy}}, hold, hold, {{add .Healthy .Failure}}{{if $boundary}}, hold{{end}}]
+{{- else if eq .Kind "age"}}
+  - values: [now-{{.Healthy}}s, start-{{.Failure}}s, stale, hold]
+    peer_values: [now-{{.Healthy}}s, now-{{.Healthy}}s, now-{{.Healthy}}s, start-{{.Failure}}s]
+{{- else}}
+  - values: [{{.Healthy}}, {{.Failure}}, {{.Healthy}}, hold{{if $extra}}, 0{{end}}]
+    peer_values: [{{.Healthy}}, hold, hold, {{.Failure}}{{if $extra}}, hold{{end}}]
+{{- end}}
+{{- if .Inverse}}
+  - labels: {{labels .Inverse}}
+    values: [{{if eq .Healthy 1.0}}0{{else}}1{{end}}, 0, {{if eq .Healthy 1.0}}0{{else}}1{{end}}, hold{{if $extra}}, 1{{end}}]
+    peer_values: [{{if eq .Healthy 1.0}}0{{else}}1{{end}}, hold, hold, 0{{if $extra}}, hold{{end}}]
+{{- end}}
+{{- with .Requires}}
+  - metric: {{.Metric}}
+    values: [start-{{older .MaxAge}}, start, hold, hold{{if $extra}}, start{{end}}]
+    peer_values: [start-{{older .MaxAge}}, hold, hold, start{{if $extra}}, hold{{end}}]
+{{- if $extra}}
+  - metric: {{.AlternativeCounter}}
+    values: [2, 3, hold, hold, 4]
+    peer_values: [2, hold, hold, 3, hold]
+{{- end}}
+{{- end}}

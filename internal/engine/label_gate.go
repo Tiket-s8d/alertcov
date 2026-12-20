@@ -107,11 +107,12 @@ func (e Engine) matchGateRows(w domain.Workload, g labelGate, labels map[string]
 			}
 			continue
 		}
-		if (g.metric == "node_labels" || g.metric == "kube_node_labels") && pod.NodeName != "" && row["node"] != "" && row["node"] != pod.NodeName {
+		source := domain.LabelMetricFor(g.metric)
+		if source.Source == "node" && pod.NodeName != "" && row["node"] != "" && row["node"] != pod.NodeName {
 			best.alternative(g.unavailable(pod, fmt.Sprintf("%s maps to node=%q, Pod scheduled on %q", identity, row["node"], pod.NodeName), e.LabelMappings))
 			continue
 		}
-		if g.metric == "kube_pod_labels" && pod.UID != "" && row["uid"] != "" && row["uid"] != pod.UID {
+		if source.UID && pod.UID != "" && row["uid"] != "" && row["uid"] != pod.UID {
 			best.alternative(g.unavailable(pod, fmt.Sprintf("series uid=%q differs from current Pod uid=%q", row["uid"], pod.UID), e.LabelMappings))
 			continue
 		}

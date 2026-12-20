@@ -58,35 +58,50 @@ VM_TOOL="$(find "$VM_DIR" -type f -name 'vmalert-tool*' | head -n 1)"
 
 ### Что проверяет сценарий
 
-Все 11 правил содержат `behavior` в ветках `detect.any_of`. Например, проверку очереди можно полностью описать данными.
+Все 11 правил задают в YAML порядок проверок, входные метрики и ожидаемое поведение алерта. В каждой ветке `detect.any_of` можно указать собственные `dependencies` и `behavior`. Имена этапов произвольные. Аудитор показывает их в `--details` и `targets[].conditions`.
+
+В [примере с очередью](examples/queue-depth.yaml) глубина очереди сначала равна порогу, затем превышает его и возвращается к норме. На последнем этапе очередь растёт только у соседнего Pod.
 
 ```yaml
-id: queue-depth
-name: Queue depth
-severity: warning
-detect:
-  any_of:
-    - metric: app_queue_depth
-      behavior: {kind: gauge, healthy: 100, failure: 101, within: 5m, recovery: 20m}
-scope: {resource: pod}
-checks: [alert_exists, alert_scope, alert_health]
+behavior:
+  phases:
+    - {name: healthy,  after: 16m, expect: inactive, scope: all}
+    - {name: failure,  after: 5m,  expect: firing,   within: true}
+    - {name: recovery, after: 20m, expect: inactive, scope: all, keep_firing: true}
+    - {name: neighbor, after: 5m,  expect: inactive, within: true}
+  series:
+    - values:      [100, 101, 100, 100]
+      peer_values: [100, 100, 100, 101]
 ```
-
-При отсутствии `condition` и `functions` ветка предназначена для поведенческой проверки. Статический аудит вернёт UNKNOWN для кандидата без статического критерия. Для старых веток без `behavior` неопределённым будет поведенческий результат. В [примере очереди](examples/queue-depth.yaml) заданы оба критерия.
 
 ```sh
 ./alertcov audit --mode behavioral --rules examples --profile examples/profile.yaml \
   --rule-file examples/queue-alerts.yaml --vmalert-tool "$VM_TOOL" --details
 ```
 
-- `binary` и `gauge` задают значения до и во время отказа. Для `healthy_labels` создаётся дополнительная серия нормального состояния. Для `requires` формируется временная метка старого и свежего события.
-- `counter` задаёт исходное значение и величину прироста. Для целого порога выше единицы дополнительно проверяется прирост на одно событие меньше порога.
-- `age` задаёт возраст события в секундах. При восстановлении серия помечается как устаревшая.
-- `within` задаёт срок срабатывания с учётом `for`. Без `within` проверяется первое вычисление, на котором истёк `for`. `recovery` задаёт время до проверки восстановления с дополнительной выдержкой `keep_firing_for`.
+| Поле | Как оно работает |
+| --- | --- |
+| `phases[].after` | Время от начала этапа до проверки, например `0s` или `5m`. Значение `for` берёт выдержку из самого алерта. Следующий этап начинается через один интервал вычисления после проверки. |
+| `expect` | `firing` требует активного алерта, `inactive` требует отсутствия состояния firing. В каждом сценарии нужны оба вида проверки. |
+| `within: true` | Проверить весь этап до указанного срока включительно. Для `firing` достаточно одного срабатывания, для `inactive` нельзя сработать ни разу. По умолчанию проверяется одна точка на первом вычислении по истечении `after`. |
+| `keep_firing: true` | Прибавить к сроку `keep_firing_for` из алерта. Полезно при восстановлении. |
+| `scope` | По умолчанию `target` проверяет `namespace` и `pod` цели. Значение `all` проверяет все экземпляры этого алерта в тесте. |
+| `series[].metric` | Без имени или с `$source` используется метрика ветки и её метки. Чтобы подать дополнительный сигнал, укажите имя метрики. Поле `labels` задаёт метки конкретной серии, например `{reason: Error}`. |
+| `values` и `peer_values` | Ровно одно значение на этап. `values` задаёт данные цели, необязательное `peer_values` добавляет соседний Pod. Значение числа сохраняется весь этап. |
+| `hold` и `stale` | `hold` повторяет предыдущий отсчёт и недопустим в начале. `stale` означает, что серия перестала поступать. |
+| `start` и `now` | Время начала этапа и время текущего отсчёта в секундах Unix. Допускается смещение, например `start-901s` или `now-5m`. |
 
-В `--details` и `targets[].conditions` видны нормальное состояние (`healthy`), отказ (`failure`), восстановление (`recovery`), отказ соседнего Pod (`neighbor`) и при необходимости `below_threshold`. Проверяется состояние `ALERTS` с метками `namespace` и `pod` целевой серии. Группировка по namespace без имени Pod не подтверждает такое покрытие. Для контейнерных правил событие моделируется по очереди для каждого контейнера. Алерт может агрегировать до Pod.
+Для контейнерных правил аудитор моделирует событие по очереди для каждого контейнера. Алерт может агрегировать до Pod. Группировка только по namespace не подтверждает покрытие конкретного Pod.
 
-Тесты выполняются в изолированном временном каталоге. Каждая зависимая recording rule получает отдельную группу в порядке вычисления. Поддерживаются однозначные цепочки и фильтры `and on(...)` с прямой метрикой или сравнением `== 1`. Дополнительные входы без данных, циклы, ошибки инструмента и неоднозначности дают UNKNOWN. Временные смещения групп, реальное расписание сбора, доставка уведомлений и все возможные сочетания метрик не проверяются. PASS подтверждает только пройденные сценарии. Сравнивайте обе оценки, если важны точные пороги и окна из `condition` и `window`.
+### Зависимости между метриками
+
+Каждая запись `dependencies` обязательна. Внутри группы достаточно одного варианта `any_of`. В статическом режиме `on` задаёт ключи `and on(...)`, которые должны сохраниться после агрегации. `function` принимает `raw`, `binary`, `age` или функцию одного диапазона, например `increase`. Для диапазона обязательно точное `window`. Метки `labels` ограничивают выбор серии.
+
+В поведенческом режиме аудитор ищет входы в исходном выражении и цепочке recording rules. Отсутствие всех метрик обязательной группы даёт `FAIL`. Для каждой возможной входной метрики нужны данные в `behavior.series`. Оригинальное выражение исполняет `vmalert-tool`. Чтобы проверить важность каждого условия, добавляйте этапы, на которых меняется только один сигнал.
+
+Тесты выполняются в отдельном временном каталоге. Поддерживаются однозначные цепочки recording rules и фильтры `and on(...)` с прямой метрикой или сравнением `== 1`. Неизвестные входы без данных, циклы, неоднозначности и ошибки инструмента дают `UNKNOWN`. Без `behavior` поведенческая проверка не подтверждает покрытие. Без `condition` и `functions` можно описать только поведенческий тест.
+
+`PASS` подтверждает прохождение заданных этапов. Точное совпадение порогов, окон и ключей соединения проверяет статический режим. Для обеих оценок используйте `--mode full`. Доставка уведомлений, реальные интервалы сбора и временные смещения групп в тест не входят.
 
 ## Каталог алертов для Pod
 
@@ -198,6 +213,13 @@ detect:
     - metric: app_queue_depth
       functions: {any_of: [raw]}
       condition: {operator: ">", value: 100}
+      behavior:
+        phases:
+          - {name: normal, after: 2m, expect: inactive}
+          - {name: overload, after: 5m, expect: firing, within: true}
+          - {name: drained, after: 5m, expect: inactive, keep_firing: true}
+        series:
+          - values: [100, 101, 0]
 scope: {resource: pod}
 checks: [alert_exists, alert_scope, alert_health]
 ```
@@ -213,7 +235,8 @@ checks: [alert_exists, alert_scope, alert_health]
 | `functions.any_of` | `binary` по умолчанию различает 0 и 1, допускает `max_over_time`. `raw` требует прямого числового сравнения. `age` проверяет `time() - metric` в секундах. Для функций одного диапазона, например `increase`, `rate` или `avg_over_time`, нужно окно. |
 | `window` | Включительные границы `min` и `max`. Одинаковые границы задают точное окно. Для `raw`, `age` и `binary` поле опускается. |
 | `condition` | Для числовых условий должны совпасть оператор и порог. Для `binary` подходят сравнения, которые принимают 1 и отвергают 0. |
-| `requires` | Дополнительная проверка времени события через `and on(...) (time() - metric < max_age)`. Ключи соединения задаются в `on`, длительность в `max_age`. |
+| `dependencies` | Группы обязательных сигналов, их условия и ключи соединения. См. [зависимости между метриками](#зависимости-между-метриками). |
+| `behavior.phases`, `behavior.series` | Этапы синтетического теста и последовательности значений входных метрик. |
 | `scope.resource` | Единица проверки — `pod`, `container` или `init_container`. Для Pod можно добавить `include: failed` или `include: deleting`. |
 
 Пример из [правила OOMKilled](rules/kubernetes.oomkilled.yaml) допускает два источника сигнала.
@@ -224,10 +247,20 @@ detect:
     - metric: kube_pod_container_status_last_terminated_reason
       labels: {reason: OOMKilled}
       condition: {operator: ">", value: 0}
-      requires:
-        metric: kube_pod_container_status_last_terminated_timestamp
-        max_age: 15m
-        on: [namespace, pod, container]
+      dependencies:
+        - on: [namespace, pod, container]
+          any_of:
+            - metric: kube_pod_container_status_last_terminated_timestamp
+              function: age
+              condition: {operator: "<", value: 900}
+            - metric: kube_pod_container_status_restarts_total
+              function: increase
+              window: 15m
+              condition: {operator: ">", value: 0}
+            - metric: kube_pod_container_status_restarts_total
+              function: increase
+              window: 15m
+              condition: {operator: ">=", value: 1}
     - metric: container_oom_events_total
       functions: {any_of: [increase, rate]}
       window: {min: 1m, max: 15m}
@@ -236,7 +269,7 @@ detect:
 
 `detect_positive_delta: true` допускает `increase(...) > 0`, `increase(...) >= 1` и `rate(...) > 0`. В диапазон попадает и `7m`. Сравнение накопленного счётчика с нулём даёт UNKNOWN, поскольку событие могло произойти давно.
 
-Старые файлы с `semantic`, `semantic_alternatives` и `checks: [{type: alert_exists}, ...]` по-прежнему читаются. В одном файле используйте один формат описания условий.
+Старые файлы с `semantic`, `semantic_alternatives` и `checks: [{type: alert_exists}, ...]` по-прежнему читаются. Старые `requires` и `behavior.kind` также поддерживаются. В одной ветке выбирайте один способ задания зависимостей и один формат поведения. Для новых правил используйте `dependencies` и явные `phases` с `series`.
 
 ### Быстрая проверка выражения встроенной командой `simulate`
 
@@ -254,7 +287,7 @@ detect:
 
 ### OOMKilled после рестарта
 
-В `requires.alternative_counter` можно указать счётчик, прирост которого подтверждает недавнее событие за окно `max_age`. Обе части должны сохранить ключи `requires.on`. Для OOMKilled поддерживается, например, такое выражение.
+В первой ветке [правила OOMKilled](rules/kubernetes.oomkilled.yaml) давность события подтверждают метка времени или прирост счётчика рестартов за 15 минут. Обе части соединения должны сохранить `namespace`, `pod` и `container`. Например, подходит такое выражение.
 
 ```promql
 sum by (namespace, pod, container) (
@@ -266,7 +299,7 @@ and on (namespace, pod, container)
 ) == 1)
 ```
 
-Тест `ordinary_restart` дополнительно моделирует рестарт с причиной `Error` и проверяет, что алерт на OOM не срабатывает.
+Для `kube_pod_container_status_restarts_total` задано `values: [2, 3, hold, hold, 4]`. Первый прирост совпадает с `OOMKilled`. При втором приросте на этапе `ordinary_restart` причина меняется на `Error`. Если алерт срабатывает и в этом случае, проверка завершается с `FAIL`.
 
 ### Примеры распознаваемых выражений
 

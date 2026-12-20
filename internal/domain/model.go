@@ -39,7 +39,7 @@ func (c *CheckSpec) UnmarshalYAML(node *yaml.Node) error {
 }
 
 // Match is accepted for compatibility with existing YAML. The matcher
-// always evaluates the semantic definition, including legacy CrashLoop.
+// always evaluates the semantic definition.
 type Match struct {
 	AlertNames []string          `yaml:"alert_names"`
 	Labels     map[string]string `yaml:"labels"`
@@ -52,6 +52,7 @@ type Condition struct {
 }
 
 type SemanticSpec struct {
+	Dependencies  []Dependency          `yaml:"-" json:"dependencies,omitempty"`
 	Behavior      *BehaviorSpec         `yaml:"-" json:"behavior,omitempty"`
 	MinWindow     string                `yaml:"-" json:"min_window,omitempty"`
 	HealthyLabels map[string]string     `yaml:"-" json:"healthy_labels,omitempty"`
@@ -65,11 +66,8 @@ type SemanticSpec struct {
 }
 
 type BehaviorSpec struct {
-	Within   string  `yaml:"within" json:"within,omitempty"`
-	Kind     string  `yaml:"kind" json:"kind"`
-	Healthy  float64 `yaml:"healthy" json:"healthy"`
-	Failure  float64 `yaml:"failure" json:"failure"`
-	Recovery string  `yaml:"recovery" json:"recovery"`
+	Phases []Phase       `yaml:"phases,omitempty" json:"phases,omitempty"`
+	Series []InputSeries `yaml:"series,omitempty" json:"series,omitempty"`
 }
 
 type TimestampRequirement struct {
@@ -100,16 +98,12 @@ type Rule struct {
 	Checks []CheckSpec `yaml:"checks"`
 }
 
-// SemanticDefinition keeps existing crashloop profiles compatible.
+// SemanticDefinition keeps earlier name-only profiles compatible.
 func (r Rule) SemanticDefinition() SemanticSpec {
 	if r.Semantic != nil {
 		return *r.Semantic
 	}
-	return SemanticSpec{
-		Metric:    "kube_pod_container_status_waiting_reason",
-		Labels:    map[string]string{"reason": "CrashLoopBackOff"},
-		Condition: Condition{Operator: ">", Value: 0},
-	}
+	return legacy.Rules[r.ID]
 }
 
 func (r Rule) SemanticDefinitions() []SemanticSpec {

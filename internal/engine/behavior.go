@@ -224,6 +224,11 @@ func (e Engine) EvaluateBehavior(ctx context.Context, w domain.Workload, p Behav
 		}
 		a := c.alert
 		candidate := domain.Candidate{Alert: a.Name, Group: a.Group, ID: a.ID, Expression: a.Query, MatchMethod: "behavior"}
+		if errors.Is(c.err, behavior.ErrMissingDependency) {
+			candidate.Checks = []domain.Check{{Type: domain.Exists, Status: domain.Fail, Reason: c.err.Error()}}
+			s.Candidates = append(s.Candidates, candidate)
+			continue
+		}
 		h := health(a, e.Now)
 		for _, rec := range c.deps.Recordings {
 			candidate.RecordingRules = append(candidate.RecordingRules, rec.Name)

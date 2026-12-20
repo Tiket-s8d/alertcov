@@ -4,7 +4,15 @@ severity: critical
 detect:
   any_of:
     - metric: kube_pod_container_status_waiting_reason
-      behavior: {kind: binary, healthy: 0, failure: 1, recovery: 20m}
+      behavior:
+        phases:
+          - {name: healthy, after: 16m, expect: inactive, scope: all}
+          - {name: failure, after: for, expect: firing}
+          - {name: recovery, after: 20m, expect: inactive, scope: all, keep_firing: true}
+          - {name: neighbor, after: for, expect: inactive}
+        series:
+          - values: [0, 1, 0, 0]
+            peer_values: [0, 0, 0, 1]
       labels:
         reason: CrashLoopBackOff
       condition:

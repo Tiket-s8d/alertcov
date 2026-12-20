@@ -29,6 +29,7 @@ func TestMetricNameSelectors(t *testing.T) {
 }
 
 func TestTimedSignals(t *testing.T) {
+	const terminationTimestamp = "kube_pod_container_status_last_terminated_timestamp"
 	const restarts = "kube_pod_container_status_restarts_total"
 	const deletion = "kube_pod_deletion_timestamp"
 	const reason = "kube_pod_container_status_last_terminated_reason"

@@ -4,7 +4,15 @@ severity: warning
 detect:
   any_of:
     - metric: app_queue_depth
-      behavior: {kind: gauge, healthy: 100, failure: 101, within: 5m, recovery: 20m}
+      behavior:
+        phases:
+          - {name: healthy, after: 16m, expect: inactive, scope: all}
+          - {name: failure, after: 5m, expect: firing, within: true}
+          - {name: recovery, after: 20m, expect: inactive, scope: all, keep_firing: true}
+          - {name: neighbor, after: 5m, expect: inactive, within: true}
+        series:
+          - values: [100, 101, 100, 100]
+            peer_values: [100, 100, 100, 101]
       functions: {any_of: [raw]}
       condition: {operator: ">", value: 100}
 scope:

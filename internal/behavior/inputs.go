@@ -65,154 +65,108 @@ func ConstantSeries(metric string, labels map[string]string, value float64, coun
 	return Series{name, strings.Join(values, " ")}, nil
 }
 
-// Inputs creates a single timeline with an inclusive final recovery sample.
-func Inputs(s domain.SemanticSpec, labels map[string]string, startUnix int64, step time.Duration, healthySteps, failureSteps, recoverySteps int) ([]Series, error) {
-	if step < time.Second || step%time.Second != 0 || healthySteps < 1 || failureSteps < 1 || recoverySteps < 0 {
-		return nil, fmt.Errorf("invalid timeline")
-	}
-	if s.Behavior == nil {
-		return nil, fmt.Errorf("missing behavior for %s", s.Metric)
-	}
-	b := s.Behavior
+type phaseSpan struct {
+	start, check time.Duration
+}
+
+// timelineSeries expands the values declared for each phase on the common sample grid.
+func timelineSeries(s domain.SemanticSpec, labels map[string]string, epoch int64, step time.Duration, spans []phaseSpan, count int, peer bool) ([]Series, error) {
 	target := make(map[string]string, len(labels)+len(s.Labels))
 	for k, v := range labels {
 		target[k] = v
 	}
-	for k, v := range s.Labels {
-		target[k] = v
+	if peer {
+		target["pod"] += "-neighbor"
+		if target["uid"] != "" {
+			target["uid"] += "-neighbor"
+		}
 	}
-	if len(s.Alternatives) > 0 {
-		found := false
-		for _, reason := range s.Alternatives {
-			if target["reason"] == reason {
-				found = true
-				break
+	var result []Series
+	for _, input := range s.Behavior.Series {
+		tokens := input.Values
+		if peer {
+			tokens = input.PeerValues
+			if len(tokens) == 0 {
+				continue
 			}
 		}
-		if !found {
-			target["reason"] = s.Alternatives[0]
-		}
-	}
-	count := healthySteps + failureSteps + recoverySteps + 1
-	name, err := seriesName(s.Metric, target)
-	if err != nil {
-		return nil, err
-	}
-	vals := make([]string, count)
-	healthy, err := number(b.Healthy)
-	if err != nil {
-		return nil, err
-	}
-	failure, err := number(b.Failure)
-	if err != nil {
-		return nil, err
-	}
-	seconds := int64(step / time.Second)
-	switch b.Kind {
-	case "binary", "gauge":
-		for i := range vals {
-			vals[i] = healthy
-			if i >= healthySteps && i < healthySteps+failureSteps {
-				vals[i] = failure
-			}
-		}
-	case "counter":
-		jump, err := number(b.Healthy + b.Failure)
-		if err != nil {
-			return nil, err
-		}
-		for i := range vals {
-			vals[i] = healthy
-			if i >= healthySteps {
-				vals[i] = jump
-			}
-		}
-	case "age":
-		if b.Healthy < 0 || b.Failure <= b.Healthy {
-			return nil, fmt.Errorf("age behavior requires increasing nonnegative ages")
-		}
-		stamp := strconv.FormatFloat(float64(startUnix+int64(healthySteps)*seconds)-b.Failure, 'f', -1, 64)
-		for i := range vals {
-			vals[i] = "stale"
-			if i < healthySteps {
-				vals[i] = strconv.FormatFloat(float64(startUnix+int64(i)*seconds)-b.Healthy, 'f', -1, 64)
-			} else if i < healthySteps+failureSteps {
-				vals[i] = stamp
-			}
-		}
-	default:
-		return nil, fmt.Errorf("unsupported behavior %q", b.Kind)
-	}
-	result := []Series{{name, strings.Join(vals, " ")}}
-	// Emit the complementary healthy label series for one-hot metrics.
-	if len(s.HealthyLabels) > 0 {
-		other := make(map[string]string, len(target))
+		metric := input.Metric
+		ls := make(map[string]string, len(target)+len(s.Labels)+len(input.Labels))
 		for k, v := range target {
-			other[k] = v
+			ls[k] = v
 		}
-		for k, v := range s.HealthyLabels {
-			other[k] = v
+		if metric != "" && metric != "$source" && metric != s.Metric {
+			for k := range s.Labels {
+				delete(ls, k)
+			}
+			delete(ls, "reason")
+		} else {
+			metric = s.Metric
+			for k, v := range s.Labels {
+				ls[k] = v
+			}
+			if len(s.Alternatives) > 0 {
+				found := false
+				for _, reason := range s.Alternatives {
+					if ls["reason"] == reason {
+						found = true
+					}
+				}
+				if !found {
+					ls["reason"] = s.Alternatives[0]
+				}
+			}
 		}
-		n, err := seriesName(s.Metric, other)
+		for k, v := range input.Labels {
+			ls[k] = v
+		}
+		name, err := seriesName(metric, ls)
 		if err != nil {
 			return nil, err
 		}
-		v := make([]string, count)
-		for i := range v {
-			v[i] = "0"
-			if b.Kind == "binary" && vals[i] == "0" || b.Kind != "binary" && (i < healthySteps || i >= healthySteps+failureSteps) {
-				v[i] = "1"
-			}
+		if len(tokens) != len(spans) {
+			return nil, fmt.Errorf("series %s has %d values for %d phases", metric, len(tokens), len(spans))
 		}
-		result = append(result, Series{n, strings.Join(v, " ")})
-	}
-	if req := s.Requires; req != nil {
-		joinLabels := make(map[string]string, len(labels))
-		for k, v := range labels {
-			joinLabels[k] = v
-		}
-		for k := range s.Labels {
-			delete(joinLabels, k)
-		}
-		for _, k := range req.On {
-			if v, ok := target[k]; ok {
-				joinLabels[k] = v
-			}
-		}
-		n, err := seriesName(req.Metric, joinLabels)
-		if err != nil {
-			return nil, err
-		}
-		age, err := time.ParseDuration(req.MaxAge)
-		if err != nil || age < time.Second {
-			return nil, fmt.Errorf("invalid max age")
-		}
-		v := make([]string, count)
-		fresh := startUnix + int64(healthySteps)*seconds
-		old := startUnix - int64(age/time.Second) - seconds
-		for i := range v {
-			switch {
-			case i < healthySteps:
-				v[i] = strconv.FormatInt(old, 10)
-			default:
-				v[i] = strconv.FormatInt(fresh, 10)
-			}
-		}
-		result = append(result, Series{n, strings.Join(v, " ")})
-		if req.AlternativeCounter != "" {
-			counterName, err := seriesName(req.AlternativeCounter, joinLabels)
+		samples := make([]domain.Sample, len(tokens))
+		for i, token := range tokens {
+			samples[i], err = domain.ParseSample(token)
 			if err != nil {
 				return nil, err
 			}
-			for i := range v {
-				v[i] = "2"
-				if i >= healthySteps {
-					v[i] = "3"
-				}
-			}
-			result = append(result, Series{counterName, strings.Join(v, " ")})
 		}
+		values := make([]string, count)
+		phase := 0
+		for i := range values {
+			at := time.Duration(i) * step
+			for phase+1 < len(spans) && at >= spans[phase+1].start {
+				phase++
+			}
+			sample := samples[phase]
+			switch sample.Kind {
+			case "number":
+				values[i], err = number(sample.Number)
+			case "stale":
+				values[i] = "stale"
+			case "hold":
+				if i == 0 {
+					return nil, fmt.Errorf("hold requires a previous sample in %s", metric)
+				}
+				values[i] = values[i-1]
+			case "now", "start":
+				stamp := at
+				if sample.Kind == "start" {
+					stamp = spans[phase].start
+				}
+				stamp += sample.Offset
+				values[i] = strconv.FormatFloat(float64(epoch)+stamp.Seconds(), 'f', -1, 64)
+			default:
+				return nil, fmt.Errorf("unsupported sample %q", sample.Kind)
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		result = append(result, Series{name, strings.Join(values, " ")})
 	}
-
 	return result, nil
 }

@@ -207,8 +207,8 @@ func renderHandoff(reports []domain.Report, rules []domain.Rule, profile domain.
 			if sem.MinWindow != "" {
 				evidence["min_window"] = sem.MinWindow
 			}
-			if sem.Requires != nil {
-				evidence["requires"] = sem.Requires
+			if len(sem.Dependencies) > 0 {
+				evidence["dependencies"] = sem.Dependencies
 			}
 			if len(sem.HealthyLabels) > 0 {
 				evidence["healthy_labels"] = sem.HealthyLabels

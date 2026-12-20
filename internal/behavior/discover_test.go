@@ -10,7 +10,7 @@ import (
 )
 
 func TestDiscover(t *testing.T) {
-	spec := domain.SemanticSpec{Metric: "raw", Requires: &domain.TimestampRequirement{Metric: "stamp"}}
+	spec := domain.SemanticSpec{Metric: "raw", Behavior: &domain.BehaviorSpec{Series: []domain.InputSeries{{Metric: "stamp"}}}}
 	recordings := []domain.Alert{
 		{Name: "first", Query: `sum(rate(raw{zone="a"}[5m]))`},
 		{Name: "second", Query: `first * 3`},
@@ -34,6 +34,22 @@ func TestDiscover(t *testing.T) {
 	for _, q := range []string{`abs(raw{zone=~"a|b"}) + raw{zone="c"}`, `raw and on (pod) stamp`, `raw and on (pod) gate`} {
 		if _, err := Discover(domain.Alert{Query: q}, nil, spec); err != nil {
 			t.Errorf("%s: %v", q, err)
+		}
+	}
+}
+
+func TestDiscoverRequiresEachGroupAcrossRecordings(t *testing.T) {
+	spec := domain.SemanticSpec{Metric: "input", Dependencies: []domain.Dependency{
+		{AnyOf: []domain.DependencySignal{{Metric: "x"}, {Metric: "y"}}},
+		{AnyOf: []domain.DependencySignal{{Metric: "z"}}},
+	}}
+	records := []domain.Alert{{Name: "computed", Query: "input + y"}}
+	if _, err := Discover(domain.Alert{Query: "computed + z"}, records, spec); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"computed", "input + z"} {
+		if _, err := Discover(domain.Alert{Query: q}, records, spec); !errors.Is(err, ErrMissingDependency) {
+			t.Fatalf("%s: %v", q, err)
 		}
 	}
 }

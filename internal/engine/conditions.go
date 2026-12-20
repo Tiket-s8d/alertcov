@@ -63,10 +63,11 @@ func objectLabel(pod domain.PodContext, metric, key string, mappings []domain.La
 	}
 	var labels map[string]string
 	var kind string
-	switch metric {
-	case "kube_pod_labels", "pod_labels":
+	source := domain.LabelMetricFor(metric)
+	switch source.Source {
+	case "pod":
 		kind, labels = "Pod", pod.Labels
-	case "kube_node_labels", "node_labels":
+	case "node":
 		kind, labels = "Node", pod.NodeLabels
 	default:
 		return "", "", false
@@ -85,7 +86,7 @@ func objectLabel(pod domain.PodContext, metric, key string, mappings []domain.La
 			return kind + " " + name, labels[name], true
 		}
 	}
-	if !strings.HasPrefix(metric, "kube_") {
+	if source.Plain {
 		v, ok := labels[key]
 		return kind + " " + key, v, ok
 	}

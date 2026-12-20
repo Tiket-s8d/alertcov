@@ -4,7 +4,16 @@ severity: critical
 detect:
   any_of:
     - metric: kube_pod_container_status_restarts_total
-      behavior: {kind: counter, healthy: 2, failure: 3, recovery: 20m}
+      behavior:
+        phases:
+          - {name: healthy, after: 16m, expect: inactive, scope: all}
+          - {name: failure, after: for, expect: firing}
+          - {name: recovery, after: 20m, expect: inactive, scope: all, keep_firing: true}
+          - {name: neighbor, after: for, expect: inactive}
+          - {name: below_threshold, after: for, expect: inactive}
+        series:
+          - values: [2, 5, hold, hold, 7]
+            peer_values: [2, 2, 2, 5, hold]
       functions: {any_of: [increase]}
       window: {min: 15m, max: 15m}
       condition:

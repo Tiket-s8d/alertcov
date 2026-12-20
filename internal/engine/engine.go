@@ -54,6 +54,9 @@ func MatchAlerts(rule domain.Rule, alerts []domain.Alert, recordingRules ...doma
 				continue
 			}
 			analysis, err := analyzeCondition(expr, semantic, recordings, map[string]bool{})
+			if err == nil {
+				err = requireJoinKeys(analysis, []string{"namespace", "pod"})
+			}
 			if err != nil {
 				// A later alternative can still prove this expression.
 				if match.method == "" {
@@ -126,14 +129,30 @@ func (a MatchedAlert) existenceCheck() domain.Check {
 	case spec.Mode == "age":
 		signal = "time() - " + spec.Metric
 	}
-	if spec.Requires != nil {
-		if a.analysis.counterJoin {
-			signal += fmt.Sprintf(" with increase(%s[%s]) > 0", spec.Requires.AlternativeCounter, spec.Requires.MaxAge)
-		} else {
-			signal += fmt.Sprintf(" with %s age < %s", spec.Requires.Metric, spec.Requires.MaxAge)
+	signal += fmt.Sprintf(" %s %g", spec.Condition.Operator, spec.Condition.Value)
+	for _, dependency := range a.analysis.matchedSignals {
+		operand := dependency.Metric
+		if len(dependency.Labels) > 0 {
+			keys := make([]string, 0, len(dependency.Labels))
+			for key := range dependency.Labels {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+			filters := make([]string, 0, len(keys))
+			for _, key := range keys {
+				filters = append(filters, key+"="+strconv.Quote(dependency.Labels[key]))
+			}
+			operand += "{" + strings.Join(filters, ",") + "}"
 		}
+		switch {
+		case dependency.Function == "age":
+			operand = "time() - " + operand
+		case dependency.Window != "":
+			operand = fmt.Sprintf("%s(%s[%s])", dependency.Function, operand, dependency.Window)
+		}
+		signal += fmt.Sprintf(" and %s %s %g", operand, dependency.Condition.Operator, dependency.Condition.Value)
 	}
-	reason := fmt.Sprintf("loaded alert matched by %s (criterion: %s %s %g)", a.method, signal, spec.Condition.Operator, spec.Condition.Value)
+	reason := fmt.Sprintf("loaded alert matched by %s (criterion: %s)", a.method, signal)
 	return domain.Check{Type: domain.Exists, Status: domain.Pass, Reason: reason}
 }
 
